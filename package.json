@@ -1,0 +1,81 @@
+{
+  "name": "google-flow-master-mcp",
+  "version": "1.0.0",
+  "description": "Google Flow Master MCP by DevGhor: a safe Google Flow MCP server for Veo, Omni Flash and Nano Banana. a safe Google Flow MCP server. Prepare-then-confirm credit spending, daily per-account limits, duplicate guard, multi-account Chromium profiles, live capability discovery, validated downloads and FFmpeg review.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "flow-master": "dist/index.js",
+    "flow-master-cli": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "extension",
+    "scripts/install-extension.ps1",
+    "scripts/setup-antigravity.mjs",
+    "README.md",
+    "NOTICE.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "AGENTS.md",
+    "README.bn.md",
+    "INSTALL.md",
+    "scripts/install-windows.ps1"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && tsx --test tests/**/*.test.ts",
+    "check": "npm run typecheck && npm test",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "account": "tsx src/cli.ts account",
+    "install-extension": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-extension.ps1",
+    "setup:antigravity": "node scripts/setup-antigravity.mjs"
+  },
+  "keywords": [
+    "devghor",
+    "devghorhq",
+    "mcp",
+    "model-context-protocol",
+    "google-flow",
+    "google-antigravity",
+    "codex",
+    "veo",
+    "omni-flash",
+    "nano-banana",
+    "video-generation",
+    "image-generation",
+    "playwright",
+    "remotion",
+    "google-flow-mcp",
+    "mcp-server"
+  ],
+  "author": "DevGhorHQ",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DevGhorHQ/google-flow-master-mcp.git"
+  },
+  "homepage": "https://github.com/DevGhorHQ/google-flow-master-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/DevGhorHQ/google-flow-master-mcp/issues"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "playwright": "^1.61.1",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "DevGhor Flow Login Bridge",
+  "version": "1.0.0",
+  "description": "Connect Google accounts already signed into Chromium to your local Flow MCP server.",
+  "homepage_url": "https://github.com/DevGhorHQ/google-flow-master-mcp",
+  "permissions": ["cookies"],
+  "host_permissions": [
+    "https://google.com/*",
+    "https://*.google.com/*",
+    "https://labs.google/*",
+    "http://127.0.0.1/*"
+  ],
+  "action": {
+    "default_title": "Connect Google Flow",
+    "default_popup": "popup.html"
+  }
+}

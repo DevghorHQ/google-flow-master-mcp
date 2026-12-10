@@ -1,0 +1,13 @@
+# Credits
+
+DevGhor Flow Master stands on the work of these open-source projects.
+
+| Project | Stars (10 Dec 2026) | What Flow Master took |
+|---|---|---|
+| [miyakejima/google-flow-mcp](https://github.com/miyakejima/google-flow-mcp) | 34 | The whole browser engine: isolated multi-account profiles, login bridge, live capability inspection, exact-asset tracking, upscale, validated downloads |
+| [abdureda1999-ai/google-flow-mcp](https://github.com/abdureda1999-ai/google-flow-mcp) | 95 | Idea: approve every charge on its own and report its cost |
+| [Mitanshp5/Google-Flow_MCP](https://github.com/Mitanshp5/Google-Flow_MCP) | 27 | Ideas: prepare-only by default then confirm, credit budgets, FFmpeg contact-sheet review |
+
+All three are MIT-licensed. Their original copyright lines are kept in [LICENSE](LICENSE).
+
+Changes in DevGhor Flow Master: `src/safety.ts`, `src/review.ts`, tools in `src/index.ts`, rules in `src/agent-contract.ts`, a crash fix in `src/browser-manager.ts` (missing browser no longer kills the server), and tests `tests/safety.test.ts`, `tests/master-flow.test.ts`.

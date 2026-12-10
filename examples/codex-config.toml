@@ -1,0 +1,8 @@
+[mcp_servers.flow-master]
+command = "node"
+args = ["C:\\absolute\\path\\to\\google-flow-master-mcp\\dist\\index.js"]
+startup_timeout_sec = 30
+tool_timeout_sec = 1200
+
+[mcp_servers.flow-master.env]
+FLOW_MCP_HEADLESS = "0"
