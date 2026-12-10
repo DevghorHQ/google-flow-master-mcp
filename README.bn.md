@@ -39,7 +39,7 @@ GitHub-এর তিনটা সবচেয়ে জনপ্রিয় Goo
 
 ## Windows-এ ইনস্টল (গ্লোবাল, D ড্রাইভে)
 
-যা লাগবে: Node.js 20+, Google Chrome, FFmpeg (শুধু `flow_review_video`-এর জন্য), আর Flow অ্যাক্সেস আছে এমন Google অ্যাকাউন্ট।
+যা লাগবে: Node.js 22+, Google Chrome, FFmpeg (শুধু `flow_review_video`-এর জন্য), আর Flow অ্যাক্সেস আছে এমন Google অ্যাকাউন্ট।
 
 ১. সাধারণ PowerShell খুলুন (Claude অ্যাপের ভেতর থেকে নয়), তারপর কোড নামান:
 

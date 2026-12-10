@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/DevGhorHQ/google-flow-master-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/DevGhorHQ/google-flow-master-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js 20+](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![MCP](https://img.shields.io/badge/Model_Context_Protocol-compatible-7c3aed)](https://modelcontextprotocol.io/)
 
 [বাংলা](README.bn.md) · [Install](INSTALL.md) · [Safety](#safety-first) · [Tools](#tools) · [Credits](NOTICE.md)

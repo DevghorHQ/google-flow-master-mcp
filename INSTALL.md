@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Node.js 20 or newer, and Git
+- Node.js 22 or newer, and Git
 - Google Chrome (or another desktop Chromium) where your Google accounts are signed in
 - A Google account with Google Flow access
 - FFmpeg on PATH (optional, only for `flow_review_video`)

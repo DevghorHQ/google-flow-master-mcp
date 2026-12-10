@@ -13,12 +13,12 @@ Set-Location $repo
 function Need($cmd, $hint) {
   if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { throw "$cmd was not found. $hint" }
 }
-Need node "Install Node.js 20 or newer from https://nodejs.org"
-Need npm "Install Node.js 20 or newer from https://nodejs.org"
+Need node "Install Node.js 22 or newer from https://nodejs.org"
+Need npm "Install Node.js 22 or newer from https://nodejs.org"
 Need claude "Install Claude Code first: https://docs.claude.com/en/docs/claude-code"
 
 $major = [int]((node -p "process.versions.node.split('.')[0]"))
-if ($major -lt 20) { throw "Node.js 20 or newer is required (found $major)." }
+if ($major -lt 22) { throw "Node.js 22 or newer is required (found $major)." }
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
   Write-Warning "ffmpeg not found: everything works except flow_review_video."
 }

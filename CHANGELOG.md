@@ -23,6 +23,12 @@ First DevGhor Flow Master release, combining ideas from three MIT projects (see 
 ### Fixed
 
 - A missing or broken browser executable no longer crashes the whole MCP server
+- Test command works on every shell (Windows and Linux)
+
+### Security
+
+- Updated dependencies to clear all `npm audit` advisories (MCP SDK 1.32, zod 4.6 and transitive packages)
+- Node.js 22 or newer is now required (Node.js 20 is end-of-life)
 
 ## [0.2.3] - 2026-07-19
 
