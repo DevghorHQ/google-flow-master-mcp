@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/banner.jpg" alt="Google Flow Master MCP by DevGhor" width="100%">
+
 # Google Flow Master MCP
 
 <sub>by <b>DevGhor</b></sub>

@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/banner.jpg" alt="Google Flow Master MCP by DevGhor" width="100%"></p>
+
 # Google Flow Master MCP (DevGhor): নিরাপদ Google Flow MCP
 
 [English](README.md) · [Install](INSTALL.md) · [কৃতজ্ঞতা](NOTICE.md)
