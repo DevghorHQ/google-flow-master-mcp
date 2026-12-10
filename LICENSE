@@ -1,11 +1,9 @@
 MIT License
 
-DevGhor Flow Master (2026) combines and modifies code and ideas from three MIT-licensed projects:
-
-Copyright (c) 2026 miyakejima            (google-flow-mcp, the base of this code)
-Copyright (c) 2026 Abdureda              (google-flow-mcp, ideas: per-charge approval, cost reporting)
-Copyright (c) 2026 Mitanshp5             (Google-Flow_MCP, ideas: prepare/confirm, credit budget, contact sheet)
-Copyright (c) 2026 DevGhor               (DevGhor Flow Master safety layer and changes)
+Copyright (c) 2026 miyakejima
+Copyright (c) 2026 Abdureda
+Copyright (c) 2026 Mitanshp5
+Copyright (c) 2026 DevGhor
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
