@@ -14,7 +14,7 @@ import {
   selectNewMedia,
   type MediaSnapshot,
 } from "./media-selection.js";
-import { canonicalFlowProjectUrl } from "./navigation.js";
+import { canonicalFlowProjectUrl, FLOW_PROJECT_LINK_SELECTOR, isFlowProjectUrl, isFlowUrl } from "./navigation.js";
 import { safeFileStem } from "./paths.js";
 import { FlowStore } from "./store.js";
 import {
@@ -143,7 +143,7 @@ export class FlowAdapter {
         ? await this.browsers.importCookies(account.id, transferred.cookies)
         : await this.browsers.pageFor(account.id);
       const startUrl = options.chooseGoogleAccount
-        // Google rejects labs.google as a direct AccountChooser continuation
+        // Google rejects the Flow site as a direct AccountChooser continuation
         // with HTTP 400. Use the supported Google Account destination, then
         // navigate to Flow after the user selects an existing account.
         ? `https://accounts.google.com/AccountChooser?continue=${encodeURIComponent("https://myaccount.google.com/")}`
@@ -445,7 +445,7 @@ export class FlowAdapter {
 
   private async readyPage(accountId: string, requireLogin: boolean, url?: string): Promise<Page> {
     const page = await this.browsers.pageFor(accountId);
-    if (!page.url().startsWith("https://labs.google/")) {
+    if (!isFlowUrl(page.url())) {
       await page.goto(url || FLOW_URL, { waitUntil: "domcontentloaded" });
     } else if (url && page.url() !== url) {
       await page.goto(url, { waitUntil: "domcontentloaded" });
@@ -498,9 +498,9 @@ export class FlowAdapter {
   }
 
   private async hasWorkspace(page: Page): Promise<boolean> {
-    if (/\/tools\/flow\/project\//i.test(page.url())) return true;
+    if (isFlowProjectUrl(page.url())) return true;
     if (await firstVisible([this.promptLocator(page)])) return true;
-    if (await page.locator('a[href*="/tools/flow/project/"]').count().catch(() => 0)) return true;
+    if (await page.locator(FLOW_PROJECT_LINK_SELECTOR).count().catch(() => 0)) return true;
     const createControls = page.locator("button").filter({ has: page.locator("i", { hasText: /^add_2$/ }) });
     return (await createControls.count().catch(() => 0)) > 0;
   }
@@ -542,7 +542,7 @@ export class FlowAdapter {
     if (await firstVisible([this.promptLocator(page)])) return;
 
     await Promise.race([
-      page.locator('a[href*="/tools/flow/project/"]').first().waitFor({ state: "visible", timeout: 8_000 }),
+      page.locator(FLOW_PROJECT_LINK_SELECTOR).first().waitFor({ state: "visible", timeout: 8_000 }),
       page.locator("button").filter({ has: page.locator("i", { hasText: /^add_2$/ }) }).last()
         .waitFor({ state: "visible", timeout: 8_000 }),
     ]).catch(() => undefined);
@@ -560,7 +560,7 @@ export class FlowAdapter {
     }
 
     const recentProject = await firstVisible([
-      page.locator('a[href*="/tools/flow/project/"]').last(),
+      page.locator(FLOW_PROJECT_LINK_SELECTOR).last(),
     ]);
     if (recentProject) {
       await recentProject.click();
@@ -644,11 +644,20 @@ export class FlowAdapter {
     await page.keyboard.press("Escape").catch(() => undefined);
   }
 
+  // The Agent settings button beside the prompt box. Flow labels it
+  // "Agent settings" with the settings_2 icon (older UI: the tune icon). The
+  // top bar also has a settings_2 "Settings" button, so prefer the label and
+  // fall back to the last settings_2 button, which sits by the prompt.
+  private agentSettingsLocators(page: Page): Locator[] {
+    return [
+      page.getByRole("button", { name: /^agent settings$/i }).last(),
+      page.locator("button").filter({ has: page.locator("i", { hasText: /^tune$/ }) }).last(),
+      page.locator("button").filter({ has: page.locator("i", { hasText: /^settings_2$/ }) }).last(),
+    ];
+  }
+
   private async openAgentSettings(page: Page): Promise<boolean> {
-    const tune = await firstVisible([
-      page.locator("button").filter({ has: page.locator("i", { hasText: /^tune$/ }) }),
-      page.locator("button").filter({ has: page.locator("i", { hasText: /^settings_2$/ }) }),
-    ]);
+    const tune = await firstVisible(this.agentSettingsLocators(page));
     if (!tune) return false;
     await tune.click();
     await page.waitForTimeout(400);
@@ -887,26 +896,35 @@ export class FlowAdapter {
 
   private async ensureAgentAutoApprove(page: Page): Promise<void> {
     await page.keyboard.press("Escape").catch(() => undefined);
+    // Old UI: a radio with value AUTO_APPROVE plus a Save button. Current UI
+    // (flow.google.com): "Confirm before generating" Always/Never toggles with
+    // no value attribute that save on click; "Never" is the last toggle.
+    const autoApproveLocators = [
+      page.locator('[role="radio"][value="AUTO_APPROVE"]'),
+      page.locator('flow-confirm-before-generating-toggles [role="radio"]').last(),
+    ];
+    const isLegacyRadio = async (radio: Locator): Promise<boolean> =>
+      (await radio.getAttribute("value").catch(() => null)) === "AUTO_APPROVE";
     const openSettings = async (): Promise<Locator> => {
-      const alreadyOpen = await firstVisible([page.locator('[role="radio"][value="AUTO_APPROVE"]')]);
+      const alreadyOpen = await firstVisible(autoApproveLocators);
       if (alreadyOpen) return alreadyOpen;
-      const settings = await firstVisible([
-        page.locator("button").filter({ has: page.locator("i", { hasText: /^tune$/ }) }).last(),
-      ]);
+      const settings = await firstVisible(this.agentSettingsLocators(page));
       if (!settings) {
         throw new FlowError("ui_changed", "Flow Agent settings could not be opened to disable repeated credit confirmations.");
       }
       await settings.click();
       await page.waitForTimeout(300);
-      const radio = await firstVisible([page.locator('[role="radio"][value="AUTO_APPROVE"]')]);
+      const radio = await firstVisible(autoApproveLocators);
       if (!radio) {
         throw new FlowError("ui_changed", "Flow Agent settings did not expose the language-independent AUTO_APPROVE option.");
       }
       return radio;
     };
     const closeSettings = async (): Promise<void> => {
+      // Old UI: a "close" icon. Current UI: an arrow_back "Back" button whose
+      // icon is a mat-icon, not an <i>.
       const close = await firstVisible([
-        page.locator("button").filter({ has: page.locator("i", { hasText: /^close$/ }) }).last(),
+        page.locator("button").filter({ has: page.locator("i, mat-icon", { hasText: /^(?:close|arrow_back)$/ }) }).last(),
       ]);
       if (close) await close.click();
       else await page.keyboard.press("Escape").catch(() => undefined);
@@ -915,12 +933,15 @@ export class FlowAdapter {
 
     let autoApprove = await openSettings();
     if (await autoApprove.getAttribute("aria-checked") !== "true") {
+      const legacy = await isLegacyRadio(autoApprove);
       await autoApprove.click();
-      const save = await lastVisible(page.locator("button:not([role])").filter({ hasNot: page.locator("i") }));
-      if (!save) {
-        throw new FlowError("ui_changed", "Flow Agent settings did not expose its Save control.");
+      if (legacy) {
+        const save = await lastVisible(page.locator("button:not([role])").filter({ hasNot: page.locator("i") }));
+        if (!save) {
+          throw new FlowError("ui_changed", "Flow Agent settings did not expose its Save control.");
+        }
+        await save.click();
       }
-      await save.click();
       await page.waitForTimeout(500);
       if (await autoApprove.isVisible().catch(() => false)) await closeSettings();
 
@@ -933,9 +954,7 @@ export class FlowAdapter {
   }
 
   private async clickGenerate(page: Page, mediaType: MediaType, mediaBaseline: number): Promise<void> {
-    const agentUi = Boolean(await firstVisible([
-      page.locator("button").filter({ has: page.locator("i", { hasText: /^tune$/ }) }),
-    ]));
+    const agentUi = Boolean(await firstVisible(this.agentSettingsLocators(page)));
     const checkIcons = page.locator("i.google-symbols").filter({ hasText: /^check$/ });
     const approvalBaseline = await visibleCount(checkIcons);
     const button = await firstVisible([

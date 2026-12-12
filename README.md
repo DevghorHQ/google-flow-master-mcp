@@ -19,7 +19,7 @@
 
 ---
 
-Google Flow Master MCP (DevGhor Flow Master) is a local [Model Context Protocol](https://modelcontextprotocol.io/) server. It drives [Google Flow](https://labs.google/fx/tools/flow) (Veo, Omni Flash, Nano Banana) through an isolated, signed-in Chrome profile on your own computer, and saves the results straight into your project, for example a Remotion `public/broll/` folder. No generation API key is needed; Flow charges your own credits.
+Google Flow Master MCP (DevGhor Flow Master) is a local [Model Context Protocol](https://modelcontextprotocol.io/) server. It drives [Google Flow](https://flow.google.com/) (Veo, Omni Flash, Nano Banana) through an isolated, signed-in Chrome profile on your own computer, and saves the results straight into your project, for example a Remotion `public/broll/` folder. No generation API key is needed; Flow charges your own credits.
 
 It brings together the best ideas of the three most-starred Google Flow MCP projects on GitHub (see [NOTICE.md](NOTICE.md)) and adds a safety layer so an AI agent can never spend credits you did not approve.
 

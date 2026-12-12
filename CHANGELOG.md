@@ -2,6 +2,13 @@
 
 All notable changes to DevGhor Flow Master are documented here. Versions 0.x are the upstream history of miyakejima/google-flow-mcp, on which this project is based.
 
+## [Unreleased]
+
+### Fixed
+
+- Google Flow moved from `labs.google/fx/tools/flow` to `flow.google.com` (the old address redirects). Flow pages and project workspaces are now recognised on both sites, so account connection no longer stops at "Flow opened its public landing page"
+- Flow Agent settings: find the new "Agent settings" button (`settings_2` icon) and the "Confirm before generating" Always/Never toggles, which save on click and close with Back
+
 ## [1.0.0] - 2026-12-10
 
 First DevGhor Flow Master release, combining ideas from three MIT projects (see NOTICE.md).
