@@ -8,6 +8,8 @@ All notable changes to DevGhor Flow Master are documented here. Versions 0.x are
 
 - Google Flow moved from `labs.google/fx/tools/flow` to `flow.google.com` (the old address redirects). Flow pages and project workspaces are now recognised on both sites, so account connection no longer stops at "Flow opened its public landing page"
 - Flow Agent settings: find the new "Agent settings" button (`settings_2` icon) and the "Confirm before generating" Always/Never toggles, which save on click and close with Back
+- Prompt box without Flow Agent: set Image/Video, aspect ratio, model family and output count in the new prompt-box settings (mode chosen by its icon), find "Start generation", and send the prompt without the agent-only "Create exactly N" prefix
+- Generated videos on flow.google.com appear as gallery thumbnails instead of `<video>` elements: detect them by their video hotbar and download the original size through the tile's Download menu
 
 ## [1.0.0] - 2026-12-10
 

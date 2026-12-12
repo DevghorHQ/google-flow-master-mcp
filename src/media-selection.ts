@@ -5,6 +5,8 @@ export interface MediaSnapshot {
   keys: string[];
   ready: boolean;
   sourceUrl?: string;
+  /** A flow.google.com gallery tile: sourceUrl is only its thumbnail. */
+  galleryTile?: boolean;
 }
 
 function overlaps(left: string[], right: ReadonlySet<string>): boolean {

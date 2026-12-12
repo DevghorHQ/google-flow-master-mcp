@@ -337,9 +337,10 @@ export class FlowAdapter {
         await this.store.updateJob(job, "configuring", { creditConfirmationMode: "auto_approve" });
         await this.configureGeneration(page, request);
         await this.attachReferences(page, request.referenceFiles);
+        const directPrompt = await this.usesPromptBoxSettings(page);
         await this.fillPrompt(
           page,
-          `${request.mediaType === "video"
+          directPrompt ? request.prompt : `${request.mediaType === "video"
             ? request.outputs === 1 ? "Create exactly one video" : `Create exactly ${request.outputs} videos`
             : request.outputs === 1 ? "Create exactly one image" : `Create exactly ${request.outputs} images`}: ${request.prompt}`,
         );
@@ -600,6 +601,10 @@ export class FlowAdapter {
       .split(/\n+/)
       .map((text) => parseDurationSeconds(text))
       .filter((value): value is number => value !== undefined));
+    if (await this.usesPromptBoxSettings(page)) {
+      await this.configurePromptBoxGeneration(page, request);
+      return;
+    }
     if (await this.openAgentSettings(page)) {
       await this.configureAgentGeneration(page, request, durationHints);
       return;
@@ -644,16 +649,120 @@ export class FlowAdapter {
     await page.keyboard.press("Escape").catch(() => undefined);
   }
 
-  // The Agent settings button beside the prompt box. Flow labels it
-  // "Agent settings" with the settings_2 icon (older UI: the tune icon). The
-  // top bar also has a settings_2 "Settings" button, so prefer the label and
-  // fall back to the last settings_2 button, which sits by the prompt.
+  // The Agent settings button beside the prompt box, shown only while Flow
+  // Agent is on. Flow labels it "Agent settings" (settings_2 icon; older UI:
+  // the tune icon). The top bar's "Settings" button shares the settings_2
+  // icon, so that icon alone is never used to find it.
   private agentSettingsLocators(page: Page): Locator[] {
     return [
       page.getByRole("button", { name: /^agent settings$/i }).last(),
       page.locator("button").filter({ has: page.locator("i", { hasText: /^tune$/ }) }).last(),
-      page.locator("button").filter({ has: page.locator("i", { hasText: /^settings_2$/ }) }).last(),
     ];
+  }
+
+  // Current flow.google.com prompt box without Flow Agent: a settings chip
+  // opens <flow-prompt-box-settings> with Mode (Image/Video), aspect ratio,
+  // model family, resolution, length and output-count toggles.
+  private promptBoxSettingsTrigger(page: Page): Locator {
+    return page.locator("button:has([settingstriggercontent])").last();
+  }
+
+  private async usesPromptBoxSettings(page: Page): Promise<boolean> {
+    return Boolean(await firstVisible([this.promptBoxSettingsTrigger(page)]));
+  }
+
+  private async configurePromptBoxGeneration(page: Page, request: GenerationRequest): Promise<void> {
+    const box = page.locator("flow-prompt-box-settings");
+    if (!(await box.isVisible().catch(() => false))) {
+      await this.promptBoxSettingsTrigger(page).click();
+      await box.waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
+    }
+    if (!(await box.isVisible().catch(() => false))) {
+      throw new FlowError("ui_changed", "Flow's prompt-box settings did not open.");
+    }
+    // A toggle's label sits in its own <span>; its icon name (e.g. crop_9_16)
+    // runs into the label text, so match the label span, not the button.
+    const radioByText = (scope: Locator, text: RegExp): Locator =>
+      scope.locator('[role="radio"]').filter({ has: page.locator("span", { hasText: text }) });
+    const choose = async (radio: Locator, what: string, offered: () => Promise<string[]>): Promise<void> => {
+      if (!(await radio.count())) {
+        throw new FlowError("unsupported_option", `Flow does not offer that ${what} here.`, await offered());
+      }
+      if (await radio.first().getAttribute("aria-checked") !== "true") {
+        await radio.first().click();
+        await page.waitForTimeout(400);
+      }
+    };
+    const radioTexts = async (): Promise<string[]> =>
+      (await box.locator('[role="radio"]').allInnerTexts()).map((text) => text.replace(/\s+/g, " ").trim());
+
+    // Mode: identified by its language-independent icon.
+    const modeIcon = request.mediaType === "video" ? "videocam" : "image";
+    await choose(
+      box.locator('[role="radio"]').filter({ has: page.locator("mat-icon, i", { hasText: new RegExp(`^${modeIcon}$`) }) }),
+      "media type",
+      radioTexts,
+    );
+
+    if (request.aspectRatio && request.aspectRatio !== "ui-default") {
+      const ratio = new RegExp(`^\\s*${this.escapeRegex(request.aspectRatio)}\\s*$`);
+      const asToggle = radioByText(box, ratio);
+      if (await asToggle.count()) {
+        await choose(asToggle, "aspect ratio", radioTexts);
+      } else {
+        const menuButton = box.locator("flow-aspect-ratio-menu button").first();
+        if (!(await menuButton.count())) {
+          throw new FlowError("unsupported_option", `Aspect ratio ${request.aspectRatio} is not offered here.`);
+        }
+        await menuButton.click();
+        await page.waitForTimeout(300);
+        const item = page.locator('[role="menuitem"], [role="menuitemradio"]').filter({ hasText: ratio }).first();
+        if (!(await item.count())) {
+          const offered = await page.locator('[role="menuitem"], [role="menuitemradio"]').allInnerTexts();
+          await page.keyboard.press("Escape").catch(() => undefined);
+          throw new FlowError("unsupported_option", `Aspect ratio ${request.aspectRatio} is not offered here.`, offered);
+        }
+        await item.click();
+        await page.waitForTimeout(300);
+      }
+    }
+
+    if (request.model && request.model !== "ui-default") {
+      const requestedId = normalizeCapabilityId(request.model);
+      const modelButton = box.locator('button[aria-haspopup="menu"]:not(flow-aspect-ratio-menu button)').last();
+      if (!(await modelButton.count())) throw new FlowError("ui_changed", "Could not find Flow's model menu.");
+      if (normalizeCapabilityId(await modelButton.innerText()) !== requestedId) {
+        await modelButton.click();
+        await page.waitForTimeout(400);
+        const items = page.locator('[role="menuitem"], [role="menuitemradio"]');
+        const labels = await items.allInnerTexts();
+        const index = labels.findIndex((label) => normalizeCapabilityId(label) === requestedId);
+        if (index < 0) {
+          await page.keyboard.press("Escape").catch(() => undefined);
+          throw new FlowError(
+            "unsupported_option",
+            `Model '${request.model}' is not offered for ${request.mediaType} generation.`,
+            labels.map((label) => `${normalizeCapabilityId(label)} (${cleanCapabilityLabel(label)})`),
+          );
+        }
+        await items.nth(index).click();
+        await page.waitForTimeout(400);
+      }
+    }
+
+    if (request.mediaType === "video" && request.durationSeconds) {
+      const shown = parseDurationSeconds(await box.locator("flow-duration-slider").innerText().catch(() => ""));
+      if (shown !== request.durationSeconds) {
+        throw new FlowError(
+          "unsupported_option",
+          `Flow's length slider shows ${shown ?? "an unknown length"}; choosing ${request.durationSeconds} seconds is not supported yet. Omit durationSeconds.`,
+        );
+      }
+    }
+
+    await choose(radioByText(box, new RegExp(`^\\s*x${request.outputs}\\s*$`)), "output count", radioTexts);
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await page.waitForTimeout(300);
   }
 
   private async openAgentSettings(page: Page): Promise<boolean> {
@@ -896,6 +1005,9 @@ export class FlowAdapter {
 
   private async ensureAgentAutoApprove(page: Page): Promise<void> {
     await page.keyboard.press("Escape").catch(() => undefined);
+    // Without Flow Agent the prompt box generates directly: there is no
+    // agent confirmation to turn off. Credit consent stays with flow_confirm.
+    if (!(await firstVisible(this.agentSettingsLocators(page))) && await this.usesPromptBoxSettings(page)) return;
     // Old UI: a radio with value AUTO_APPROVE plus a Save button. Current UI
     // (flow.google.com): "Confirm before generating" Always/Never toggles with
     // no value attribute that save on click; "Never" is the last toggle.
@@ -958,7 +1070,8 @@ export class FlowAdapter {
     const checkIcons = page.locator("i.google-symbols").filter({ hasText: /^check$/ });
     const approvalBaseline = await visibleCount(checkIcons);
     const button = await firstVisible([
-      page.locator("button").filter({ has: page.locator("i", { hasText: /^arrow_forward$/ }) }).last(),
+      page.locator('button[type="submit"]').filter({ has: page.locator("i, mat-icon", { hasText: /^arrow_forward$/ }) }).last(),
+      page.locator("button").filter({ has: page.locator("i, mat-icon", { hasText: /^arrow_forward$/ }) }).last(),
       page.getByRole("button", { name: /^generate(?: image| video)?$/i }).last(),
       page.getByRole("button", { name: /^(?:crear|generar)$/i }).last(),
       page.getByText(/^generate(?: image| video)?$/i),
@@ -999,9 +1112,12 @@ export class FlowAdapter {
     }
   }
 
+  // flow.google.com shows generated media as gallery tiles: a thumbnail
+  // <img> next to a <flow-video-hotbar> or <flow-image-hotbar>. Older Flow
+  // rendered <video> elements and googleusercontent images.
   private mediaLocator(page: Page, type: MediaType): Locator {
-    if (type === "video") return page.locator("video");
-    return page.locator('img[src^="blob:"], img[src*="googleusercontent"], img[src*="ggpht"]');
+    if (type === "video") return page.locator("video, img:has(~ div flow-video-hotbar)");
+    return page.locator('img:has(~ div flow-image-hotbar), img[src^="blob:"], img[src*="googleusercontent"], img[src*="ggpht"]');
   }
 
   private async mediaSnapshots(page: Page, type: MediaType): Promise<MediaSnapshot[]> {
@@ -1060,10 +1176,19 @@ export class FlowAdapter {
         keys.push(html.dataset.flowMcpAssetKey);
       }
 
+      const galleryTile = element instanceof HTMLImageElement
+        && Boolean(element.parentElement?.querySelector("flow-video-hotbar, flow-image-hotbar"));
       const ready = element instanceof HTMLVideoElement
         ? element.readyState >= 1 && Number.isFinite(element.duration) && element.duration > 0
-        : element instanceof HTMLImageElement && element.complete && element.naturalWidth >= 256;
-      return { index, keys: [...new Set(keys)], ready, ...(sourceUrl ? { sourceUrl } : {}) };
+        : element instanceof HTMLImageElement && element.complete
+          && (galleryTile ? element.naturalWidth > 0 : element.naturalWidth >= 256);
+      return {
+        index,
+        keys: [...new Set(keys)],
+        ready,
+        ...(sourceUrl ? { sourceUrl } : {}),
+        ...(galleryTile ? { galleryTile } : {}),
+      };
     }));
   }
 
@@ -1282,6 +1407,13 @@ export class FlowAdapter {
 
     for (let offset = 0; offset < assetCount; offset += 1) {
       const targetSnapshot = tracked[offset]!;
+      if (targetSnapshot.galleryTile && job.mediaType === "video") {
+        const stem = safeFileStem(job.fileName || job.prompt.slice(0, 60));
+        const suffix = assetCount > 1 ? `-${offset + 1}` : "";
+        const thumbnail = this.mediaLocator(page, "video").nth(targetSnapshot.index);
+        downloaded.push(await this.downloadVideoTile(page, thumbnail, job.outputDirectory, `${stem}-${job.id.slice(0, 8)}${suffix}`));
+        continue;
+      }
       if (!targetSnapshot.sourceUrl) {
         throw new FlowError("download_failed", "The tracked Flow asset has no downloadable source URL.");
       }
@@ -1333,6 +1465,50 @@ export class FlowAdapter {
       mediaProbe: probes,
     });
     await this.writeManifest(completed);
+  }
+
+  // Gallery tile > More options (hotbar menu) > Download > original size.
+  // The submenu lists an animated GIF first, then the original resolution,
+  // then upscales; the original is the second entry.
+  private async downloadVideoTile(page: Page, thumbnail: Locator, directory: string, stem: string): Promise<string> {
+    const closeMenus = async () => {
+      for (let attempt = 0; attempt < 3 && await page.locator('[role="menu"]').count(); attempt += 1) {
+        await page.keyboard.press("Escape").catch(() => undefined);
+        await page.waitForTimeout(200);
+      }
+    };
+    await closeMenus();
+    const tile = thumbnail.locator("xpath=..");
+    const more = tile.locator('flow-video-hotbar button[aria-haspopup="menu"]').first();
+    if (!(await more.count())) throw new FlowError("ui_changed", "The generated video tile has no options menu.");
+    await thumbnail.scrollIntoViewIfNeeded().catch(() => undefined);
+    await more.evaluate((button) => (button as HTMLElement).click());
+    await page.waitForTimeout(500);
+    const download = page.locator('[role="menuitem"][aria-haspopup="menu"]')
+      .filter({ has: page.locator("mat-icon, i", { hasText: /^download$/ }) }).first();
+    if (!(await download.count())) {
+      await closeMenus();
+      throw new FlowError("ui_changed", "The video's options menu has no Download entry.");
+    }
+    await download.hover().catch(() => undefined);
+    await download.click();
+    await page.waitForTimeout(600);
+    const items = page.locator('[role="menu"]').last().locator('[role="menuitem"]');
+    const labels = (await items.allInnerTexts()).map((text) => text.replace(/\s+/g, " ").trim());
+    if (labels.length < 2 || !/^\d+p\b/i.test(labels[1]!)) {
+      await closeMenus();
+      throw new FlowError("ui_changed", "Flow's Download menu does not list an original-size video.", labels);
+    }
+    const [captured] = await Promise.all([
+      page.waitForEvent("download", { timeout: 180_000 }),
+      items.nth(1).click(),
+    ]);
+    await mkdir(directory, { recursive: true });
+    const extension = path.extname(captured.suggestedFilename()) || ".mp4";
+    const destination = path.join(directory, `${stem}${extension}`);
+    await captured.saveAs(destination);
+    await closeMenus();
+    return destination;
   }
 
   private async saveCapturedDownload(job: FlowJob, download: Download, suffix: string): Promise<void> {
