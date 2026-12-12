@@ -2,7 +2,15 @@
 
 All notable changes to DevGhor Flow Master are documented here. Versions 0.x are the upstream history of miyakejima/google-flow-mcp, on which this project is based.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-12
+
+Verified end to end on the new flow.google.com with Omni 1.2 Flash (videos) and Nano Banana 3 (images).
+
+### Added
+
+- Video length: `durationSeconds` now sets Flow's Length slider (Omni Flash offers 3–15 seconds), and `flow_inspect_account` reports the lengths the account offers
+- Windows installer: `-Browser` to run Flow in Brave, Edge or another Chromium (`FLOW_MCP_BROWSER_EXECUTABLE`), and registration in `~\.claude.json` when only the Claude desktop app is installed
+- Step-by-step install and usage lesson with first requests and a troubleshooting table in `INSTALL.md` and `README.bn.md`
 
 ### Fixed
 
@@ -10,6 +18,10 @@ All notable changes to DevGhor Flow Master are documented here. Versions 0.x are
 - Flow Agent settings: find the new "Agent settings" button (`settings_2` icon) and the "Confirm before generating" Always/Never toggles, which save on click and close with Back
 - Prompt box without Flow Agent: set Image/Video, aspect ratio, model family and output count in the new prompt-box settings (mode chosen by its icon), find "Start generation", and send the prompt without the agent-only "Create exactly N" prefix
 - Generated videos on flow.google.com appear as gallery thumbnails instead of `<video>` elements: detect them by their video hotbar and download the original size through the tile's Download menu
+- Generated images are detected the same way (image hotbar) and downloaded at original size through the Download menu, which lists sizes such as "2K Original size"
+- Image aspect ratios in Flow's ratio menu ("4:5 Portrait") are matched by their ratio label
+- A tile's long-press menu left a full-page backdrop that blocked the next click; it is now dismissed after inspecting, downloading, and before configuring a generation
+- A job whose download failed part-way stayed at `downloading`; `flow_job_status` now retries the download for the same assets (no credits)
 
 ## [1.0.0] - 2026-12-10
 
