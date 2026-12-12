@@ -2,6 +2,12 @@
 
 All notable changes to DevGhor Flow Master are documented here. Versions 0.x are the upstream history of miyakejima/google-flow-mcp, on which this project is based.
 
+## [1.1.1] - 2026-12-12
+
+### Fixed
+
+- Video length could silently stay at the wrong value: after jumping the Length slider to its start, the code read the label before Flow redrew it, saw the old length and stopped (a 10-second request came out 3 seconds long). The slider now moves by an exact number of steps, and generation stops unless both the slider's value and its label show the requested length
+
 ## [1.1.0] - 2026-12-12
 
 Verified end to end on the new flow.google.com with Omni 1.2 Flash (videos) and Nano Banana 3 (images).

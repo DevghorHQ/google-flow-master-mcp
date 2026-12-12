@@ -1508,17 +1508,24 @@ export class FlowAdapter {
         offered.map(String),
       );
     }
+    // Move by an exact number of steps and check the input's own value: the
+    // label redraws late, so reading it right after a key press can still
+    // show the previous length.
     const input = slider.locator('input[type="range"]');
-    const readShown = async () => parseDurationSeconds(await slider.innerText().catch(() => ""));
+    const min = Number(await input.getAttribute("min"));
+    const target = min + offered.indexOf(seconds);
     await input.focus();
     await page.keyboard.press("Home");
-    for (let step = 0; step < offered.length && await readShown() !== seconds; step += 1) {
+    await page.waitForTimeout(150);
+    for (let step = min; step < target; step += 1) {
       await page.keyboard.press("ArrowRight");
       await page.waitForTimeout(60);
     }
-    const shown = await readShown();
-    if (shown !== seconds) {
-      throw new FlowError("ui_changed", `Flow's Length slider shows ${shown ?? "an unknown length"} after setting ${seconds} seconds.`);
+    await page.waitForTimeout(300);
+    const value = Number(await input.inputValue());
+    const shown = parseDurationSeconds(await slider.innerText().catch(() => ""));
+    if (value !== target || shown !== seconds) {
+      throw new FlowError("ui_changed", `Flow's Length slider shows ${shown ?? "an unknown length"} (step ${value}) after setting ${seconds} seconds.`);
     }
   }
 

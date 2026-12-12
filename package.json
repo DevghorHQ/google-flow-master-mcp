@@ -1,6 +1,6 @@
 {
   "name": "google-flow-master-mcp",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Google Flow Master MCP by DevGhor: a safe Google Flow MCP server for Veo, Omni Flash and Nano Banana. a safe Google Flow MCP server. Prepare-then-confirm credit spending, daily per-account limits, duplicate guard, multi-account Chromium profiles, live capability discovery, validated downloads and FFmpeg review.",
   "type": "module",
   "main": "dist/index.js",
