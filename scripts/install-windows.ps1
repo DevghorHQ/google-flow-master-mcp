@@ -1,10 +1,13 @@
 # DevGhor Flow Master: Windows installer for Claude Code (user scope, all projects).
 # Usage (normal PowerShell, inside the repository folder):
 #   powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -DataDir "D:\Development\All AI\MCP\flow-master-data"
+#   powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -DataDir "D:\AI\flow-master-data"
+#   ... -Browser "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe"   (Brave, Edge or another Chromium)
+# Without the `claude` command (Claude desktop app only) it writes the entry into ~\.claude.json itself.
 param(
   [string]$DataDir = "$env:LOCALAPPDATA\devghor-flow-master",
-  [string]$Name = "flow-master"
+  [string]$Name = "flow-master",
+  [string]$Browser = ""
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -15,7 +18,6 @@ function Need($cmd, $hint) {
 }
 Need node "Install Node.js 22 or newer from https://nodejs.org"
 Need npm "Install Node.js 22 or newer from https://nodejs.org"
-Need claude "Install Claude Code first: https://docs.claude.com/en/docs/claude-code"
 
 $major = [int]((node -p "process.versions.node.split('.')[0]"))
 if ($major -lt 22) { throw "Node.js 22 or newer is required (found $major)." }
@@ -29,8 +31,33 @@ npm run check
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $entry = Join-Path $repo "dist\index.js"
-claude mcp remove --scope user $Name 2>$null | Out-Null
-claude mcp add --scope user $Name -e "FLOW_MCP_DATA_DIR=$DataDir" -- node "$entry"
+if ($Browser -and -not (Test-Path $Browser)) { throw "Browser not found: $Browser" }
+$envArgs = @("-e", "FLOW_MCP_DATA_DIR=$DataDir")
+if ($Browser) { $envArgs += @("-e", "FLOW_MCP_BROWSER_EXECUTABLE=$Browser") }
+
+if (Get-Command claude -ErrorAction SilentlyContinue) {
+  claude mcp remove --scope user $Name 2>$null | Out-Null
+  claude mcp add --scope user $Name @envArgs -- node "$entry"
+} else {
+  # Claude desktop app without the CLI: add the server to ~\.claude.json (user scope), keeping every other entry.
+  $config = Join-Path $env:USERPROFILE ".claude.json"
+  $script = @'
+const fs = require("fs");
+const [file, name, entry, dataDir, browser] = process.argv.slice(2);
+const json = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) : {};
+json.mcpServers = json.mcpServers || {};
+const env = { FLOW_MCP_DATA_DIR: dataDir };
+if (browser) env.FLOW_MCP_BROWSER_EXECUTABLE = browser;
+json.mcpServers[name] = { type: "stdio", command: "node", args: [entry], env };
+fs.writeFileSync(file, JSON.stringify(json, null, 2));
+'@
+  # Run from a file: Windows PowerShell 5.1 drops the quotes inside `node -e "<code>"`.
+  $tmp = Join-Path $env:TEMP "flow-master-register.cjs"
+  Set-Content -Path $tmp -Value $script -Encoding UTF8
+  node $tmp $config $Name $entry $DataDir $Browser
+  Remove-Item $tmp -Force
+  Write-Host "Added '$Name' to $config. Restart the Claude app to load it."
+}
 
 $ext = Join-Path $repo "extension"
 Set-Clipboard -Value $ext
@@ -38,6 +65,7 @@ Write-Host ""
 Write-Host "Done. Claude Code now has the '$Name' MCP server in every project." -ForegroundColor Green
 Write-Host "Data folder: $DataDir  (policy.json and ledger.jsonl live here)"
 Write-Host ""
-Write-Host "Last step, once: Chrome > chrome://extensions > Developer mode > Load unpacked >"
+Write-Host "Last step, once: in the browser where you are signed in to Google (Chrome: chrome://extensions, Brave: brave://extensions, Edge: edge://extensions)"
+Write-Host "  > Developer mode > Load unpacked >"
 Write-Host "  $ext   (path copied to clipboard)"
 Write-Host "Then tell Claude: Connect my Google Flow account as personal"

@@ -27,7 +27,7 @@ const extensionDirectory = fileURLToPath(new URL("../extension/", import.meta.ur
 
 const server = new McpServer({
   name: "flow-master",
-  version: "1.0.0",
+  version: "1.1.0",
   description: "Automates Google Flow through user-owned, persistent Chromium sessions and saves generated media locally.",
 }, {
   instructions: FLOW_AGENT_INSTRUCTIONS,
@@ -138,7 +138,9 @@ server.registerTool(
         ],
         exampleRequests: [
           "Create one 16:9 Omni Flash video of a glass jellyfish floating through a rainy neon city and save it in my project.",
-          "Generate a vertical 9:16 image with Nano Banana 2 using this reference image.",
+          "Make a 10-second 9:16 promo video for my shop and save it in D:\\Ads.",
+          "Make a 4:5 Facebook ad image with Nano Banana for my coaching centre, with the headline 'Learn Web Design'.",
+          "Generate a vertical 9:16 image with Nano Banana using this reference image.",
           "Inspect my Flow account and tell me which models, ratios, durations, output counts, and upscales are available.",
           "Upscale the last generated video to the highest option my Flow account currently offers.",
           "Download the finished clip into my Remotion public/generated/flow folder.",

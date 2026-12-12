@@ -262,6 +262,7 @@ export class FlowAdapter {
         .filter((value): value is number => value !== undefined));
       let agentCapabilities: AgentSettingsCapabilities | undefined;
       let controlText: string[] = [];
+      let promptBoxDurations: number[] = [];
       if (await this.openAgentSettings(page)) {
         agentCapabilities = await this.readAgentSettings(page, durationHints);
         controlText = [
@@ -272,6 +273,14 @@ export class FlowAdapter {
         ];
         const back = await lastVisible(page.locator("button").filter({ has: page.locator("i", { hasText: /^arrow_back$/ }) }));
         if (back) await back.click().catch(() => undefined);
+      } else if (await this.usesPromptBoxSettings(page)) {
+        await this.dismissOverlays(page);
+        await this.promptBoxSettingsTrigger(page).click().catch(() => undefined);
+        await page.waitForTimeout(500);
+        const box = page.locator("flow-prompt-box-settings").last();
+        promptBoxDurations = await this.durationSliderRange(box).catch(() => []);
+        controlText = await visibleText(page.locator('flow-prompt-box-settings [role="radio"], flow-prompt-box-settings button, [role="menuitem"]'));
+        await page.keyboard.press("Escape").catch(() => undefined);
       } else {
         const settings = await firstVisible([
           page.getByRole("button", { name: /settings|options|generation settings/i }).last(),
@@ -290,6 +299,7 @@ export class FlowAdapter {
         ? await this.readVideoDownloadOptions(page, videos.last()).catch(() => [])
         : [];
       await page.keyboard.press("Escape").catch(() => undefined);
+      await this.dismissOverlays(page);
       const screenshot = this.store.diagnosticPath(`inspect-${account.id}`);
       await page.screenshot({ path: screenshot, fullPage: false });
       return {
@@ -310,7 +320,8 @@ export class FlowAdapter {
         visibleAspectRatios: unique(agentCapabilities
           ? [...agentCapabilities.ratios.image, ...agentCapabilities.ratios.video]
           : controlText.flatMap((text) => text.match(/\b(?:16:9|9:16|1:1|4:3|3:4)\b/g) ?? [])),
-        visibleDurations: agentCapabilities?.durationSeconds ?? durationHints,
+        visibleDurations: agentCapabilities?.durationSeconds
+          ?? (promptBoxDurations.length ? promptBoxDurations : durationHints),
         availableUpscales: upscaleOptions
           .filter((option) => option.kind === "upscale" && option.available)
           .map((option) => option.id),
@@ -384,7 +395,9 @@ export class FlowAdapter {
     if (["completed", "failed", "needs_attention"].includes(job.status)) return job;
     return this.browsers.runExclusive(job.accountId, async () => {
       const page = await this.readyPage(job.accountId, true, job.flowProjectUrl);
-      if (job.status === "ready" && job.generatedAssets?.length) {
+      // "downloading" here means an earlier download attempt failed part-way;
+      // downloading again spends no credits, so retry it with the same assets.
+      if ((job.status === "ready" || job.status === "downloading") && job.generatedAssets?.length) {
         return await this.finalizeReadyJob(page, job, timeoutSeconds);
       }
       if (job.upscaleSubmitted && job.upscaleBaselineMediaKeys?.length) {
@@ -673,6 +686,7 @@ export class FlowAdapter {
 
   private async configurePromptBoxGeneration(page: Page, request: GenerationRequest): Promise<void> {
     const box = page.locator("flow-prompt-box-settings");
+    await this.dismissOverlays(page);
     if (!(await box.isVisible().catch(() => false))) {
       await this.promptBoxSettingsTrigger(page).click();
       await box.waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
@@ -716,7 +730,9 @@ export class FlowAdapter {
         }
         await menuButton.click();
         await page.waitForTimeout(300);
-        const item = page.locator('[role="menuitem"], [role="menuitemradio"]').filter({ hasText: ratio }).first();
+        // Items read "4:5 Portrait": match the ratio's own label span.
+        const item = page.locator('[role="menuitem"], [role="menuitemradio"]')
+          .filter({ has: page.locator("span", { hasText: ratio }) }).first();
         if (!(await item.count())) {
           const offered = await page.locator('[role="menuitem"], [role="menuitemradio"]').allInnerTexts();
           await page.keyboard.press("Escape").catch(() => undefined);
@@ -751,13 +767,7 @@ export class FlowAdapter {
     }
 
     if (request.mediaType === "video" && request.durationSeconds) {
-      const shown = parseDurationSeconds(await box.locator("flow-duration-slider").innerText().catch(() => ""));
-      if (shown !== request.durationSeconds) {
-        throw new FlowError(
-          "unsupported_option",
-          `Flow's length slider shows ${shown ?? "an unknown length"}; choosing ${request.durationSeconds} seconds is not supported yet. Omit durationSeconds.`,
-        );
-      }
+      await this.setPromptBoxDuration(page, box, request.durationSeconds);
     }
 
     await choose(radioByText(box, new RegExp(`^\\s*x${request.outputs}\\s*$`)), "output count", radioTexts);
@@ -1407,11 +1417,11 @@ export class FlowAdapter {
 
     for (let offset = 0; offset < assetCount; offset += 1) {
       const targetSnapshot = tracked[offset]!;
-      if (targetSnapshot.galleryTile && job.mediaType === "video") {
+      if (targetSnapshot.galleryTile) {
         const stem = safeFileStem(job.fileName || job.prompt.slice(0, 60));
         const suffix = assetCount > 1 ? `-${offset + 1}` : "";
-        const thumbnail = this.mediaLocator(page, "video").nth(targetSnapshot.index);
-        downloaded.push(await this.downloadVideoTile(page, thumbnail, job.outputDirectory, `${stem}-${job.id.slice(0, 8)}${suffix}`));
+        const thumbnail = this.mediaLocator(page, job.mediaType).nth(targetSnapshot.index);
+        downloaded.push(await this.downloadGalleryTile(page, thumbnail, job.outputDirectory, `${stem}-${job.id.slice(0, 8)}${suffix}`));
         continue;
       }
       if (!targetSnapshot.sourceUrl) {
@@ -1467,49 +1477,112 @@ export class FlowAdapter {
     await this.writeManifest(completed);
   }
 
-  // Gallery tile > More options (hotbar menu) > Download > original size.
-  // The submenu lists an animated GIF first, then the original resolution,
-  // then upscales; the original is the second entry.
-  private async downloadVideoTile(page: Page, thumbnail: Locator, directory: string, stem: string): Promise<string> {
-    const closeMenus = async () => {
-      for (let attempt = 0; attempt < 3 && await page.locator('[role="menu"]').count(); attempt += 1) {
-        await page.keyboard.press("Escape").catch(() => undefined);
-        await page.waitForTimeout(200);
-      }
-    };
+  // The prompt box's "Length" slider is an <input type="range"> whose steps
+  // are one second apart (Omni Flash: 3-15 s). Arrow keys move it one step,
+  // and the label beside it shows the chosen length.
+  private async durationSliderRange(box: Locator): Promise<number[]> {
+    const slider = box.locator("flow-duration-slider").first();
+    if (!(await slider.count())) return [];
+    const input = slider.locator('input[type="range"]');
+    const min = Number(await input.getAttribute("min"));
+    const max = Number(await input.getAttribute("max"));
+    const value = Number(await input.inputValue());
+    const shown = parseDurationSeconds(await slider.innerText().catch(() => ""));
+    if (shown === undefined || ![min, max, value].every(Number.isFinite) || max < min) return [];
+    const offset = shown - value;
+    const seconds: number[] = [];
+    for (let step = min; step <= max; step += 1) seconds.push(step + offset);
+    return seconds;
+  }
+
+  private async setPromptBoxDuration(page: Page, box: Locator, seconds: number): Promise<void> {
+    const slider = box.locator("flow-duration-slider").first();
+    if (!(await slider.count())) {
+      throw new FlowError("unsupported_option", "This Flow model shows no Length control. Omit durationSeconds.");
+    }
+    const offered = await this.durationSliderRange(box);
+    if (!offered.includes(seconds)) {
+      throw new FlowError(
+        "unsupported_option",
+        `Flow's Length slider offers ${offered.length ? `${offered[0]}-${offered.at(-1)} seconds` : "no readable lengths"}, not ${seconds} seconds.`,
+        offered.map(String),
+      );
+    }
+    const input = slider.locator('input[type="range"]');
+    const readShown = async () => parseDurationSeconds(await slider.innerText().catch(() => ""));
+    await input.focus();
+    await page.keyboard.press("Home");
+    for (let step = 0; step < offered.length && await readShown() !== seconds; step += 1) {
+      await page.keyboard.press("ArrowRight");
+      await page.waitForTimeout(60);
+    }
+    const shown = await readShown();
+    if (shown !== seconds) {
+      throw new FlowError("ui_changed", `Flow's Length slider shows ${shown ?? "an unknown length"} after setting ${seconds} seconds.`);
+    }
+  }
+
+  // A tile's long-press menu leaves a full-page backdrop that blocks clicks.
+  private async dismissOverlays(page: Page): Promise<void> {
+    for (let attempt = 0; attempt < 3 && await page.locator('[role="menu"]').count(); attempt += 1) {
+      await page.keyboard.press("Escape").catch(() => undefined);
+      await page.waitForTimeout(200);
+    }
+    const backdrop = page.locator("flow-mobile-long-press-menu .backdrop");
+    if (await backdrop.count()) {
+      await backdrop.first().click({ force: true, position: { x: 5, y: 5 } }).catch(() => undefined);
+      await page.waitForTimeout(300);
+    }
+  }
+
+  // Gallery tile > More options (hotbar menu) > Download. The entry either
+  // downloads directly or opens a submenu of sizes, from which the original
+  // size is chosen (never a GIF preview or an upscale).
+  private async downloadGalleryTile(page: Page, thumbnail: Locator, directory: string, stem: string): Promise<string> {
+    const closeMenus = () => this.dismissOverlays(page);
     await closeMenus();
     const tile = thumbnail.locator("xpath=..");
-    const more = tile.locator('flow-video-hotbar button[aria-haspopup="menu"]').first();
-    if (!(await more.count())) throw new FlowError("ui_changed", "The generated video tile has no options menu.");
+    const more = tile.locator('flow-video-hotbar button[aria-haspopup="menu"], flow-image-hotbar button[aria-haspopup="menu"]').first();
+    if (!(await more.count())) throw new FlowError("ui_changed", "The generated gallery tile has no options menu.");
     await thumbnail.scrollIntoViewIfNeeded().catch(() => undefined);
     await more.evaluate((button) => (button as HTMLElement).click());
     await page.waitForTimeout(500);
-    const download = page.locator('[role="menuitem"][aria-haspopup="menu"]')
+    const download = page.locator('[role="menuitem"]')
       .filter({ has: page.locator("mat-icon, i", { hasText: /^download$/ }) }).first();
     if (!(await download.count())) {
       await closeMenus();
-      throw new FlowError("ui_changed", "The video's options menu has no Download entry.");
+      throw new FlowError("ui_changed", "The asset's options menu has no Download entry.");
     }
-    await download.hover().catch(() => undefined);
-    await download.click();
-    await page.waitForTimeout(600);
-    const items = page.locator('[role="menu"]').last().locator('[role="menuitem"]');
-    const labels = (await items.allInnerTexts()).map((text) => text.replace(/\s+/g, " ").trim());
-    if (labels.length < 2 || !/^\d+p\b/i.test(labels[1]!)) {
-      await closeMenus();
-      throw new FlowError("ui_changed", "Flow's Download menu does not list an original-size video.", labels);
+    let trigger: Locator = download;
+    if (await download.getAttribute("aria-haspopup")) {
+      await download.hover().catch(() => undefined);
+      await download.click();
+      await page.waitForTimeout(600);
+      const items = page.locator('[role="menu"]').last().locator('[role="menuitem"]');
+      const labels = (await items.allInnerTexts()).map((text) => text.replace(/\s+/g, " ").trim());
+      // Videos list "270p Animated GIF", "720p Original size", upscales;
+      // images list "2K Original size", upscales. Prefer the entry named
+      // Original; otherwise take the first entry that is not a GIF or upscale.
+      let index = labels.findIndex((label) => /original/i.test(label));
+      if (index < 0) index = labels.findIndex((label) => /^\d+(?:p|k)\b/i.test(label) && !/gif|upscal/i.test(label));
+      if (index < 0) {
+        await closeMenus();
+        throw new FlowError("ui_changed", "Flow's Download menu does not list an original-size file.", labels);
+      }
+      trigger = items.nth(index);
     }
     const [captured] = await Promise.all([
       page.waitForEvent("download", { timeout: 180_000 }),
-      items.nth(1).click(),
+      trigger.click(),
     ]);
     await mkdir(directory, { recursive: true });
-    const extension = path.extname(captured.suggestedFilename()) || ".mp4";
+    const extension = path.extname(captured.suggestedFilename()) || ".bin";
     const destination = path.join(directory, `${stem}${extension}`);
     await captured.saveAs(destination);
     await closeMenus();
     return destination;
   }
+
 
   private async saveCapturedDownload(job: FlowJob, download: Download, suffix: string): Promise<void> {
     await mkdir(job.outputDirectory, { recursive: true });
