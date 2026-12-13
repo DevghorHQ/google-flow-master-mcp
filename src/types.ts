@@ -1,6 +1,8 @@
 export const FLOW_URL = "https://flow.google.com/";
 
 export type MediaType = "video" | "image";
+export const THINKING_LEVELS = ["low", "medium", "high"] as const;
+export type ThinkingLevel = typeof THINKING_LEVELS[number];
 export type UpscaleFactor = string;
 export type AccountConnectionStatus = "unverified" | "connected" | "needs_reconnect" | "access_unavailable";
 export type JobStatus =
@@ -27,6 +29,54 @@ export interface AccountRecord {
   connectionStatus?: AccountConnectionStatus;
   lastValidatedAt?: string;
   lastValidationError?: string;
+  /** Google account shown in Flow's account panel. */
+  email?: string;
+  displayName?: string;
+  plan?: string;
+  credits?: number;
+  creditsResetText?: string;
+  creditsCheckedAt?: string;
+  /** The everyday browser the session came from, as the extension reported it. */
+  browserName?: string;
+  browserProfile?: string;
+  browserProfileCandidates?: string[];
+  extensionId?: string;
+}
+
+export interface AccountInfo {
+  email?: string;
+  displayName?: string;
+  plan?: string;
+  credits?: number;
+  creditsResetText?: string;
+}
+
+export interface ConnectionResult {
+  accountId: string;
+  status: "connected";
+  email?: string;
+  name?: string;
+  plan?: string;
+  credits?: number;
+  creditsResetText?: string;
+  browser?: string;
+  browserProfile?: string;
+  /** Set when the browser profile could not be told apart: ask the user which one. */
+  browserProfileCandidates?: string[];
+  googleChooserShown: boolean;
+  message: string;
+}
+
+export interface BrowserIdentity {
+  name: string;
+  version?: string;
+  userAgent?: string;
+}
+
+export interface SelectedGoogleAccount {
+  email: string;
+  name?: string;
+  index?: number;
 }
 
 export interface AccountOptions {
@@ -49,8 +99,9 @@ export interface TransferredCookie {
 
 export interface TransferredBrowserSession {
   cookies: TransferredCookie[];
-  browser?: string;
-  profile?: string;
+  browser?: BrowserIdentity;
+  account?: SelectedGoogleAccount;
+  extensionId?: string;
   receivedAt: string;
 }
 
@@ -86,6 +137,7 @@ export interface FlowJob {
   model?: string;
   aspectRatio?: string;
   durationSeconds?: number;
+  thinkingLevel?: ThinkingLevel;
   outputs: number;
   upscale: UpscaleFactor;
   availableUpscales?: string[];
@@ -115,6 +167,7 @@ export interface GenerationRequest {
   model?: string;
   aspectRatio?: string;
   durationSeconds?: number;
+  thinkingLevel?: ThinkingLevel;
   outputs: number;
   referenceFiles: string[];
   upscale: UpscaleFactor;
@@ -143,8 +196,38 @@ export interface UiCapabilities {
   availableUpscales: string[];
   unavailableUpscales?: string[];
   upscaleOptions?: UpscaleOption[];
+  /** Per-mode choices read from Flow's prompt-box settings. */
+  promptBoxOptions?: { image?: PromptBoxModeOptions; video?: PromptBoxModeOptions };
   pageTextExcerpt: string;
   screenshot?: string;
+}
+
+export interface PromptBoxModeOptions {
+  models: Array<{ id: string; label: string; selected: boolean }>;
+  aspectRatios: string[];
+  outputCounts: number[];
+  thinkingLevels?: ThinkingLevel[];
+  durationSeconds?: number[];
+  /** Flow's own cost line for the currently selected settings, e.g. "Generating will use 30 credits". */
+  creditCostLabel?: string;
+}
+
+export interface MediaDefaults {
+  model?: string;
+  aspectRatio?: string;
+  outputs?: number;
+  thinkingLevel?: ThinkingLevel;
+  durationSeconds?: number;
+}
+
+export interface FlowPreferences {
+  version: 1;
+  /** Folder chosen by the user where flow-connections.json is kept. */
+  recordDirectory?: string;
+  accountSelection?: "ask" | "most_credits";
+  imageDefaults?: MediaDefaults;
+  videoDefaults?: MediaDefaults;
+  updatedAt?: string;
 }
 
 export interface UpscaleOption {

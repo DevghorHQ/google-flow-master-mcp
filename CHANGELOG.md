@@ -2,6 +2,28 @@
 
 All notable changes to DevGhor Flow Master are documented here. Versions 0.x are the upstream history of miyakejima/google-flow-mcp, on which this project is based.
 
+## [1.2.0] - 2026-12-13
+
+Any browser, several Google accounts, and a guided setup.
+
+### Added
+
+- Any Chromium browser: Chrome, Brave, Edge, Opera, Vivaldi or Chromium, and it does not have to be the system default. The extension reports which browser it runs in; the server finds that browser's program, lists its profiles from `Local State`, and identifies the profile that has the extension (by extension ID, then by email). When several profiles still match, the agent asks the user for the profile name
+- Several accounts at once: each browser or email sends its own session in one connection window, and `flow_complete_account_connection` connects all of them (or one, with `email`)
+- Account details read from Flow's account panel: email, name, plan (e.g. PRO), credits left and the reset time
+- `flow_setup_status`: onboarding checklist (browsers, profiles and emails; record folder; account choice; image and video defaults) with the next question to ask
+- `flow_save_setup`: saves the user's record folder, account-choice rule (`ask` or `most_credits`), image defaults (model, ratio, outputs, thinking level), video defaults (model, ratio, outputs, length) and account profiles
+- `flow_account_overview`: re-reads every connected account's credits in Flow and recommends one by the user's rule
+- `flow-connections.json` in the folder the user chooses: accounts, browsers, profiles, credits and defaults. It never contains cookies or passwords; sessions stay in the private data folder
+- `flow_inspect_account` now returns `promptBoxOptions` per mode: models, aspect ratios, output counts, thinking levels (images), lengths (videos) and Flow's own credit-cost label
+- `thinkingLevel` (low / medium / high) for `flow_prepare_image`; prepare tools fill missing settings from the saved defaults
+- New extension popup: Flow icon, connection status (desktop MCP, this browser, Flow account, credits), Google account picker, Check connection, Open Google Flow in the same browser, Reload extension, the connected accounts list, and the developer card
+
+### Changed
+
+- Connecting selects and verifies the chosen email invisibly through Google's account chooser in the server's own profile; the visible chooser window opens only as a fallback
+- The connection window stays open 15 minutes and keeps one session per browser and email
+
 ## [1.1.1] - 2026-12-12
 
 ### Fixed

@@ -52,16 +52,24 @@ try {
       ? rest.length
       : rest.findIndex((value) => value.startsWith("--")));
     const waitForAccountSelectionSeconds = waitValue ? Number.parseInt(waitValue, 10) : 600;
+    let session;
     if (!cdpUrl) {
-      cookieBridge.armForSession(300);
-      console.log("USER ACTION: Open DevGhor Flow Login Bridge in your normal signed-in Chromium and click Connect Flow. Then select the desired existing account in the temporary chooser.");
+      cookieBridge.armForSession(900);
+      console.log("USER ACTION: In the browser where your Flow email is signed in, open DevGhor Flow Login Bridge, pick the account and click Connect Google Flow.");
+      const deadline = Date.now() + 300_000;
+      while (!session && Date.now() < deadline) {
+        session = cookieBridge.takeSessions()[0];
+        if (!session) await new Promise((resolve) => setTimeout(resolve, 1_000));
+      }
+      if (!session) throw new Error("No session arrived from DevGhor Flow Login Bridge within 5 minutes.");
     }
-    console.log(await flow.connectAccount(id, labelParts.join(" ") || undefined, {
+    console.log(JSON.stringify(await flow.connectSession(session, {
       browserMode: cdpUrl ? "attach_cdp" : "extension",
-      waitForBridgeSeconds: 60,
       waitForAccountSelectionSeconds,
+      ...(id ? { accountId: id } : {}),
+      ...(labelParts.length ? { label: labelParts.join(" ") } : {}),
       ...(cdpUrl ? { cdpUrl } : {}),
-    }));
+    }), null, 2));
   } else if (action === "inspect") {
     if (!id) usage();
     console.log(JSON.stringify(await flow.inspect(id), null, 2));

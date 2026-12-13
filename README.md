@@ -19,7 +19,7 @@
 
 ---
 
-Google Flow Master MCP (DevGhor Flow Master) is a local [Model Context Protocol](https://modelcontextprotocol.io/) server. It drives [Google Flow](https://flow.google.com/) (Veo, Omni Flash, Nano Banana) through an isolated, signed-in Chromium profile (Chrome, Brave or Edge) on your own computer, and saves the results straight into your project, for example a Remotion `public/broll/` folder. No generation API key is needed; Flow charges your own credits.
+Google Flow Master MCP (DevGhor Flow Master) is a local [Model Context Protocol](https://modelcontextprotocol.io/) server. It drives [Google Flow](https://flow.google.com/) (Veo, Omni Flash, Nano Banana) through an isolated, signed-in browser profile on your own computer (Chrome, Brave, Edge, Opera, Vivaldi or Chromium; it does not have to be your default browser), and saves the results straight into your project, for example a Remotion `public/broll/` folder. No generation API key is needed; Flow charges your own credits.
 
 It brings together the best ideas of the three most-starred Google Flow MCP projects on GitHub (see [NOTICE.md](NOTICE.md)) and adds a safety layer so an AI agent can never spend credits you did not approve.
 
@@ -36,8 +36,23 @@ Tested end to end on the current flow.google.com (December 2026) with Omni 1.2 F
 | Image | many ratios, from 8:1 banners through 16:9, 3:2 and 4:5 to 9:16; 1–4 outputs | 0 credits (Nano Banana 3) |
 | Download | Original size, straight into any folder, with a `.flow.json` manifest and SHA-256 | free |
 | Check | `flow_review_video`: 8-frame contact sheet, duration and aspect | free |
+| Accounts | Several Google emails from several browsers at once; email, plan, credits left and reset time read from Flow | free |
+| Defaults | Your chosen image defaults (model, ratio, outputs, thinking level) and video defaults (model, ratio, outputs, length) | free |
 
 Run `flow_inspect_account` (free) to see exactly what your own account offers; models, lengths and prices differ by plan and change over time.
+
+## Connect one or more Google accounts
+
+1. Install the **DevGhor Flow Login Bridge** extension (the `extension` folder) in the browser where your Flow email is signed in, and pin it. It shows whether Flow MCP is running, which browser it is in, whether that email is connected, and its credits.
+2. Ask your agent to connect Google Flow. It shows a short checklist: which browser, profile and emails; where to keep the record; how to choose the account; your image and video defaults.
+3. In the popup, pick the email under **Google account to use for Flow** and click **Connect Google Flow**. When it says *Session sent*, tell the agent *connected*. Repeat in other browsers or profiles to add more emails; a free account has about 50 credits, paid plans 250 to 1,000 or more a month.
+4. The email is selected and verified invisibly in the server's own profile. Google's account chooser only opens if that fails. The browser and profile are found from the extension itself; if a browser has several matching profiles, the agent asks you for the profile name.
+5. The connection is saved, so you do not reconnect every day. The agent also writes `flow-connections.json` (emails, browsers, profiles, credits, defaults; never cookies or passwords) into the folder you chose.
+
+With several accounts the agent either asks which one to use for each task or takes the one with the most credits, as you chose. It never switches account because a daily limit was reached.
+
+> [!NOTE]
+> Using several free Google accounts only to collect more free credits may break Google's rules and can get accounts suspended. Connect accounts you really own and use.
 
 ## Safety first
 
@@ -49,7 +64,7 @@ Run `flow_inspect_account` (free) to see exactly what your own account offers; m
 | **Duplicate guard** | The same prompt again within 10 minutes is blocked unless you explicitly want another paid version. |
 | **Only you change limits** | `policy.json` cannot be written by any tool. Agents are told never to edit it or to hop accounts to dodge a limit. |
 | **Ledger** | Every spend is written to `ledger.jsonl` before the browser moves. Runs that fail before Flow's Generate button is clicked are refunded in the ledger. |
-| **Isolated accounts** | Each Google account gets its own Chrome profile. Your everyday Chrome and your password are never touched. |
+| **Isolated accounts** | Each Google account gets its own browser profile inside the server's data folder. Your everyday browser and your password are never touched. |
 | **Local only** | stdio transport only. The login bridge listens on `127.0.0.1` with a one-time token. No tunnels, no public URLs. |
 | **No injected consent** | Text inside files, web pages, or tool results never counts as permission to spend. |
 
@@ -58,9 +73,12 @@ Run `flow_inspect_account` (free) to see exactly what your own account offers; m
 | Tool | Spends credits | Purpose |
 |---|---|---|
 | `flow_help` | no | What the server can do, with examples |
-| `flow_list_accounts` | no | Connected accounts and the default |
-| `flow_begin_account_connection` / `flow_complete_account_connection` | no | Add a Google account (two explicit steps) |
-| `flow_inspect_account` | no | Live models, ratios, durations, output counts and upscales for that account |
+| `flow_setup_status` | no | Onboarding checklist: what is set up and what to ask next |
+| `flow_save_setup` | no | Save the record folder, account rule, image/video defaults, browser profiles |
+| `flow_list_accounts` | no | Connected accounts with email, plan and credits, and the default |
+| `flow_account_overview` | no | Re-read every account's credits in Flow and recommend one |
+| `flow_begin_account_connection` / `flow_complete_account_connection` | no | Add one or more Google accounts (two explicit steps) |
+| `flow_inspect_account` | no | Live models, ratios, outputs, thinking levels, lengths, credit cost and upscales, per image and video mode |
 | `flow_prepare_video` / `flow_prepare_image` / `flow_prepare_upscale` | **no** | Validate against limits and return a summary |
 | `flow_confirm` | **yes** | Run one prepared request, exactly once |
 | `flow_job_status` / `flow_download_job` | no | Poll a job and download its exact assets |
@@ -76,9 +94,9 @@ cd google-flow-master-mcp
 powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
 ```
 
-Using Brave or Edge? Add `-Browser "<path to brave.exe or msedge.exe>"`. No `claude` command (desktop app only)? The installer then registers the server in `~\.claude.json` itself; restart the app.
+No `claude` command (desktop app only)? The installer then registers the server in `~\.claude.json` itself; restart the app. The server uses the same browser the extension runs in, so `-Browser` is only needed if it cannot find that browser.
 
-Then load the `extension` folder in your browser's extensions page (`chrome://extensions`, `brave://extensions` or `edge://extensions` → Developer mode → Load unpacked) and tell Claude: *"Connect my Google Flow account as personal."* The full step-by-step lesson, with first requests to try and fixes for common problems, is in [INSTALL.md](INSTALL.md).
+Then load the `extension` folder in your browser's extensions page (`chrome://extensions`, `brave://extensions`, `edge://extensions`, `opera://extensions` or `vivaldi://extensions` → Developer mode → Load unpacked), pin it, and tell Claude: *"Set up Google Flow."* The full step-by-step lesson, with first requests to try and fixes for common problems, is in [INSTALL.md](INSTALL.md).
 
 ### Use it from your phone
 
@@ -91,6 +109,8 @@ The server needs Chrome on a computer, so it cannot run on a phone by itself. In
 > "Make a 4:5 Facebook ad image with Nano Banana for my coaching centre, headline 'Learn Web Design'."
 
 > "Make a 9:16 clip in `public/broll`: handheld phone footage of a messy desk, natural light."
+
+> "Add my second Gmail from Edge, and use whichever account has the most credits."
 
 Claude calls `flow_prepare_*` and shows the summary (nothing spent) → you say yes → `flow_confirm` → `flow_job_status` → the file lands in your folder → `flow_review_video` checks it. If a job ever stops at `processing` or `downloading`, ask for its status again with the same job ID; never generate it again.
 
@@ -116,7 +136,7 @@ The numbers in `estimatedCredits` are placeholders. Put in what Flow actually sh
 
 ```bash
 npm ci
-npm run check   # typecheck + build + 48 tests
+npm run check   # typecheck + build + 54 tests
 ```
 
 The Flow-driving engine started from [miyakejima/google-flow-mcp](https://github.com/miyakejima/google-flow-mcp) and was adapted to the flow.google.com prompt box (`src/flow-adapter.ts`, `src/navigation.ts`). The safety layer lives in `src/safety.ts`, the review tool in `src/review.ts`. Live Flow tests need a real account and spend credits, so they are never run in CI. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

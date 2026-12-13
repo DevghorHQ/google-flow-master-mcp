@@ -33,3 +33,11 @@ export function parseDurationSeconds(value: string): number | undefined {
   const match = value.match(/\b(4|6|8|10)\s*(?:s|sec|seconds?|seg|segundos?)\b/i);
   return match?.[1] ? Number.parseInt(match[1], 10) : undefined;
 }
+
+/** Reads the number from Flow's credits line, e.g. "803 Google Flow credits" or "1,250 credits". */
+export function parseCredits(value: string | undefined): number | undefined {
+  const match = value?.match(/(\d[\d.,\s]*)/);
+  if (!match?.[1]) return undefined;
+  const digits = match[1].replace(/[^\d]/g, "");
+  return digits ? Number.parseInt(digits, 10) : undefined;
+}

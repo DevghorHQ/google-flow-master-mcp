@@ -31,6 +31,7 @@ test("MCP server exposes the intended Flow tools", async (context) => {
   assert.deepEqual(
     listed.tools.map((tool) => tool.name).sort(),
     [
+      "flow_account_overview",
       "flow_begin_account_connection",
       "flow_complete_account_connection",
       "flow_confirm",
@@ -46,6 +47,8 @@ test("MCP server exposes the intended Flow tools", async (context) => {
       "flow_prepare_upscale",
       "flow_prepare_video",
       "flow_review_video",
+      "flow_save_setup",
+      "flow_setup_status",
       "flow_usage",
     ],
   );
@@ -60,11 +63,15 @@ test("MCP server exposes the intended Flow tools", async (context) => {
   assert.equal(accounts.isError, undefined);
   assert.match((accounts.content[0] as { type: "text"; text: string }).text, /"accounts": \[\]/);
   assert.match((accounts.content[0] as { type: "text"; text: string }).text, /"connectionRequired": true/);
-  assert.match((accounts.content[0] as { type: "text"; text: string }).text, /No verified default account exists/);
+  assert.match((accounts.content[0] as { type: "text"; text: string }).text, /No verified account exists. Call flow_setup_status/);
   const help = await client.callTool({ name: "flow_help", arguments: {} });
   assert.equal(help.isError, undefined);
   assert.match((help.content[0] as { type: "text"; text: string }).text, /Create Google Flow videos and images/);
   assert.match((help.content[0] as { type: "text"; text: string }).text, /exampleRequests/);
+  const setup = await client.callTool({ name: "flow_setup_status", arguments: {} });
+  const setupText = (setup.content[0] as { type: "text"; text: string }).text;
+  assert.match(setupText, /"setupComplete": false/);
+  assert.match(setupText, /"defaultBrowserNeeded": false/);
   const begin = await client.callTool({ name: "flow_begin_account_connection", arguments: { accountId: "personal" } });
   assert.equal(begin.isError, undefined);
   const beginText = (begin.content[0] as { type: "text"; text: string }).text;
@@ -77,5 +84,5 @@ test("MCP server exposes the intended Flow tools", async (context) => {
     arguments: { connectionId, userConfirmedSessionSent: true, accountId: "personal" },
   });
   assert.equal(prematureComplete.isError, true);
-  assert.match((prematureComplete.content[0] as { type: "text"; text: string }).text, /has not sent the browser session/);
+  assert.match((prematureComplete.content[0] as { type: "text"; text: string }).text, /has not sent a browser session/);
 });

@@ -100,3 +100,38 @@ test("CDP account attachment is localhost-only and persisted", async (context) =
     /localhost/,
   );
 });
+
+test("setup choices write a cookie-free record and most_credits picks the richest account", async (context) => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), "flow-mcp-setup-"));
+  context.after(async () => rm(temporary, { recursive: true, force: true }));
+  const store = new FlowStore(path.join(temporary, "data"));
+  const recordDirectory = path.join(temporary, "project");
+
+  await store.ensureAccount("one", "one@gmail.com");
+  await store.ensureAccount("two", "two@gmail.com");
+  await store.markAccountConnected("one");
+  await store.markAccountConnected("two");
+  await store.recordAccountInfo("one", { email: "One@Gmail.com", credits: 900, plan: "PRO" });
+  await store.recordAccountInfo("two", { email: "two@gmail.com", credits: 50 });
+  assert.equal((await store.listAccounts()).defaultAccountId, "two");
+  assert.equal((await store.findAccountByEmail("ONE@gmail.com"))?.id, "one");
+
+  await store.savePreferences({
+    recordDirectory,
+    accountSelection: "most_credits",
+    imageDefaults: { model: "nano-banana-3", aspectRatio: "4:5", outputs: 2, thinkingLevel: "high" },
+  });
+  await store.savePreferences({ videoDefaults: { model: "omni-1-2-flash", aspectRatio: "9:16", outputs: 1 } });
+  assert.equal((await store.listAccounts()).defaultAccountId, "one");
+  const preferences = await store.getPreferences();
+  assert.equal(preferences.imageDefaults?.thinkingLevel, "high");
+  assert.equal(preferences.videoDefaults?.aspectRatio, "9:16");
+
+  const { readFile } = await import("node:fs/promises");
+  const text = await readFile(path.join(recordDirectory, "flow-connections.json"), "utf8");
+  const record = JSON.parse(text) as { accountSelection: string; accounts: Array<{ email: string; credits: number }>; imageDefaults: { model: string } };
+  assert.equal(record.accountSelection, "most_credits");
+  assert.deepEqual(record.accounts.map((account) => [account.email, account.credits]), [["one@gmail.com", 900], ["two@gmail.com", 50]]);
+  assert.equal(record.imageDefaults.model, "nano-banana-3");
+  assert.doesNotMatch(text, /"cookies"|"SID"|"value"/);
+});

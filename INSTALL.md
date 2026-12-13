@@ -5,7 +5,7 @@ A step-by-step lesson: about 15 minutes from nothing to your first video. Every 
 ## Requirements
 
 - Node.js 22 or newer, and Git
-- Google Chrome, Brave or Microsoft Edge where your Google account is signed in
+- Any Chromium browser where your Google account is signed in: Chrome, Brave, Edge, Opera, Vivaldi or Chromium. It does **not** need to be your default browser.
 - A Google account with Google Flow access
 - FFmpeg on PATH (optional, only for `flow_review_video`)
 
@@ -30,14 +30,13 @@ powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -DataDir "D
 
 It checks Node.js, runs `npm ci` and all tests, then registers `flow-master` for every project. With the `claude` command it uses `claude mcp add --scope user`; with only the Claude desktop app it writes the same entry into `~\.claude.json` (other servers are kept). Restart Claude afterwards.
 
-Using Brave or Edge instead of Chrome? Tell the installer where it is:
+The server finds the browser the extension runs in (from the running program, else its usual install folder) and uses that same browser for Flow. Only if it cannot find it, tell the installer where it is:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Browser "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe"
-# Edge: -Browser "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 ```
 
-This sets `FLOW_MCP_BROWSER_EXECUTABLE`, the browser the server starts for Flow. On macOS or Linux add `-e FLOW_MCP_BROWSER_EXECUTABLE=/path/to/browser` to `claude mcp add`.
+This sets `FLOW_MCP_BROWSER_EXECUTABLE`. On macOS or Linux add `-e FLOW_MCP_BROWSER_EXECUTABLE=/path/to/browser` to `claude mcp add`.
 
 ### Claude Code on macOS or Linux
 
@@ -75,28 +74,45 @@ Then in Antigravity: Settings → Customizations → Installed MCP Servers → R
 
 See `examples/codex-config.toml` and `examples/mcp.json`. Always use the absolute path to `dist/index.js`.
 
-## 3. Load the DevGhor Flow Login Bridge (once)
+## 3. Load the DevGhor Flow Login Bridge (once per browser)
 
-In the browser where your Google account is already signed in:
+In each browser (and profile) where a Google email you want for Flow is signed in:
 
-1. Open `chrome://extensions/` (Brave: `brave://extensions/`, Edge: `edge://extensions/`) and turn on **Developer mode**.
+1. Open its extensions page: `chrome://extensions`, `brave://extensions`, `edge://extensions`, `opera://extensions` or `vivaldi://extensions`, and turn on **Developer mode**.
 2. Click **Load unpacked** and choose this repository's `extension` folder.
-3. Pin **DevGhor Flow Login Bridge**.
+3. Pin **DevGhor Flow Login Bridge** (the Google Flow logo) to the toolbar.
 
-No password, 2FA code, cookie export or browser restart is needed.
+The popup shows:
 
-## 4. Connect your Google accounts
+| Row | Meaning |
+|---|---|
+| Flow MCP (desktop) | Connected when the server is running on this computer |
+| This browser | The browser the extension found itself in, e.g. Brave 131 |
+| Flow account | Connected / Session sent / Not connected for the email you picked |
+| Credits | Credits left, plan (e.g. PRO) and reset time, read from Flow |
 
-Tell your assistant: *"Connect my Google Flow account as personal."*
+Buttons: **Connect Google Flow** (send this browser's session), **Check connection** (re-read the account and credits in Flow), **Open Google Flow** (opens Flow for that email in this same browser, to see it yourself), **Reload extension**.
 
-1. The assistant calls `flow_begin_account_connection` and stops.
-2. Open the extension, click **Connect Flow**, wait for **Session sent**, and reply "connected".
-3. A temporary Google account chooser opens. Pick the account, and **do not close that window yourself**; it closes on its own when the connection is done.
-4. `flow_list_accounts` shows it as `connected`.
+No password, 2-step code, cookie export, browser restart or default-browser change is needed.
 
-During the connection the server turns Flow's "Confirm before generating" setting to **Never** inside its own profile, so generation never waits for a click. Your safety comes from the prepare → confirm step instead.
+## 4. Set up and connect your Google accounts
 
-Repeat with another name (`studio`, `backup`, …) for each extra account. Each gets its own isolated profile and its own daily limits.
+Tell your assistant: *"Set up Google Flow."* It calls `flow_setup_status` and walks you through this checklist, asking each question as a choice:
+
+1. **Which browser(s), profile(s) and Google email(s)** you want to use.
+2. **Connect each email.** The assistant calls `flow_begin_account_connection` and stops. In the popup, pick the email under *Google account to use for Flow*, click **Connect Google Flow**, wait for **Session sent**. You can do this in several browsers or profiles now. Then reply "connected".
+3. The assistant calls `flow_complete_account_connection`. Each email is selected and checked **invisibly**, and its email, plan and credits are shown. Google's account chooser opens only if that fails; then click your account and leave the window open, it closes by itself.
+4. **Browser profile.** It is found from the extension. If several profiles could match, you are asked for the profile name as your browser shows it.
+5. **Where to keep the record**, usually the folder where your generated files go. `flow-connections.json` is written there: emails, browsers, profiles, credits and defaults. It never contains cookies or passwords; the signed-in sessions stay in the server's private data folder.
+6. **How to pick the account for each job**: ask every time, or use the one with the most credits (`flow_account_overview` reads them live).
+7. **Image defaults**: model, aspect ratio, number of outputs, thinking level (Low / Medium / High).
+8. **Video defaults**: model, aspect ratio, number of outputs (and length).
+
+For 7 and 8 the assistant offers only what `flow_inspect_account` reports for your account, with Flow's own credit cost for each setting. You can change any of it later: *"Change my video default to 9:16, 8 seconds."*
+
+The connection stays saved, so you do not reconnect every day; only if Google signs that account out. During the connection the server turns Flow's "Confirm before generating" setting to **Never** inside its own profile, so generation never waits for a click. Your safety comes from the prepare → confirm step instead.
+
+A free Google account has about 50 Flow credits; paid plans 250 to 1,000 or more a month. Each connected email has its own isolated profile and its own daily limits. Using several free accounts only to collect more free credits may break Google's rules and get accounts suspended.
 
 ## 5. Check it works (free)
 
@@ -130,6 +146,9 @@ Good habits:
 |---|---|
 | `processing` or `downloading` for a long time | Ask for the status of the **same job ID** again, or ask to download that job. Never generate it again: that would pay twice. |
 | `login_required` / signed out | Run the connection again (section 4). |
+| Popup says *Flow MCP: Not running* | Start your AI app (the server runs inside it), then reopen the popup. |
+| Popup cannot list your Google accounts | Your browser blocked Google's account list. Connect anyway: Google's chooser window opens and you pick the account there. |
+| Asked for a profile name | Type the profile name exactly as your browser shows it in its profile menu. |
 | `unsupported_option` | The model, ratio or length is not offered on your account. Ask to inspect the account and choose from what it lists. Nothing was spent. |
 | `budget_exceeded` | Today's limit in `policy.json` is reached. Raise it there by hand, or wait until tomorrow. |
 | `ui_changed` | Google changed the Flow page. Update the code (`git pull`, `npm ci`, `npm run check`) and restart Claude. If it still fails, open an issue with the message. |
@@ -146,4 +165,4 @@ Default data folder (change it with `FLOW_MCP_DATA_DIR`):
 | macOS | `~/Library/Application Support/devghor-flow-master` |
 | Linux | `~/.local/share/devghor-flow-master` |
 
-It holds `policy.json` (your limits), `ledger.jsonl` (spend history), `profiles/` (signed-in browser profiles: keep private, never commit or sync), `jobs/` and `diagnostics/`.
+It holds `policy.json` (your limits), `preferences.json` (your defaults and choices), `accounts.json`, `ledger.jsonl` (spend history), `profiles/` (signed-in browser profiles: keep private, never commit or sync), `jobs/` and `diagnostics/`.

@@ -3,7 +3,8 @@ import path from "node:path";
 import type { APIResponse, Download, Locator, Page } from "playwright";
 import { preferredPersistentApprovalIndex } from "./approval.js";
 import { BrowserManager } from "./browser-manager.js";
-import { cleanCapabilityLabel, normalizeCapabilityId, parseDurationSeconds, parseOutputCount, type CapabilityOption } from "./capabilities.js";
+import { identifyBrowserProfile } from "./browser-profiles.js";
+import { cleanCapabilityLabel, normalizeCapabilityId, parseCredits, parseDurationSeconds, parseOutputCount, type CapabilityOption } from "./capabilities.js";
 import { CookieBridge } from "./cookie-bridge.js";
 import { FlowError } from "./errors.js";
 import { mediaExtension, probeMedia } from "./media.js";
@@ -25,7 +26,12 @@ import {
 } from "./upscale.js";
 import {
   FLOW_URL,
+  THINKING_LEVELS,
+  type AccountInfo,
+  type ConnectionResult,
   type FlowJob,
+  type PromptBoxModeOptions,
+  type TransferredBrowserSession,
   type GenerationRequest,
   type MediaType,
   type UiCapabilities,
@@ -114,52 +120,135 @@ export class FlowAdapter {
     private readonly cookieBridge: CookieBridge,
   ) {}
 
-  async connectAccount(
-    accountId?: string,
-    label?: string,
+  /**
+   * Connects one browser session sent by the login bridge. When the extension
+   * said which Google account to use, the account is picked invisibly and
+   * verified against Flow's own account panel; Google's chooser window only
+   * opens when that is not possible.
+   */
+  async connectSession(
+    session: TransferredBrowserSession | undefined,
     options: {
+      accountId?: string;
+      label?: string;
       browserMode?: "extension" | "attach_cdp";
       cdpUrl?: string;
       chooseGoogleAccount?: boolean;
-      waitForBridgeSeconds?: number;
       waitForAccountSelectionSeconds?: number;
     } = {},
-  ): Promise<string> {
+  ): Promise<ConnectionResult> {
     const attached = options.browserMode === "attach_cdp";
-    const bridgeWaitSeconds = options.waitForBridgeSeconds ?? 15;
-    const selectionWaitSeconds = options.waitForAccountSelectionSeconds ?? 300;
-    const transferred = attached ? undefined : await this.cookieBridge.waitForSession(bridgeWaitSeconds);
-    const id = accountId ?? await this.store.availableAccountId(transferred?.profile || "flow-account");
+    const transferred = attached ? undefined : session;
+    if (!attached && !transferred) {
+      throw new FlowError("login_required", "No browser session was received from DevGhor Flow Login Bridge.");
+    }
+    const email = transferred?.account?.email;
+    const existing = email ? await this.store.findAccountByEmail(email) : undefined;
+    const id = options.accountId
+      ?? existing?.id
+      ?? await this.store.availableAccountId(email?.split("@")[0] || transferred?.browser?.name || "flow-account");
     const accountAlreadyExisted = (await this.store.listAccounts()).accounts.some((item) => item.id === id);
-    const account = await this.store.ensureAccount(id, label ?? transferred?.profile, {
+    const match = transferred
+      ? await identifyBrowserProfile(transferred.browser?.name, transferred.extensionId, email).catch(() => undefined)
+      : undefined;
+    const account = await this.store.ensureAccount(id, options.label ?? email ?? transferred?.browser?.name, {
       browserMode: attached ? "attach_cdp" : "extension",
       ...(options.cdpUrl ? { cdpUrl: options.cdpUrl } : {}),
+      ...(match?.program ? { browserExecutablePath: match.program } : {}),
     });
-    if (!attached) await this.store.setHeadlessAfterLogin(account.id, false);
+    const browserName = match?.browser ?? transferred?.browser?.name;
+    await this.store.updateAccountDetails(account.id, {
+      ...(email ? { email } : {}),
+      ...(browserName ? { browserName } : {}),
+      ...(match?.profile ? { browserProfile: match.profile.name } : {}),
+      ...(match && !match.profile ? { browserProfileCandidates: match.profiles.map((profile) => profile.name) } : {}),
+      ...(transferred?.extensionId ? { extensionId: transferred.extensionId } : {}),
+    });
+    const selectionWaitSeconds = options.waitForAccountSelectionSeconds ?? 300;
     try {
-      return await this.browsers.runExclusive(account.id, async () => {
-      await this.browsers.reset(account.id);
+      let info: AccountInfo | undefined;
+      let chooserShown = false;
+      if (attached) {
+        info = await this.openConnectedFlow(account.id, undefined, false, selectionWaitSeconds);
+      } else {
+        if (email) {
+          await this.store.setHeadlessAfterLogin(account.id, true);
+          info = await this.openConnectedFlow(account.id, transferred, true, 45, email).catch(() => undefined);
+          if (info && info.email && info.email !== email) info = undefined;
+        }
+        if (!info) {
+          chooserShown = options.chooseGoogleAccount !== false;
+          await this.store.setHeadlessAfterLogin(account.id, false);
+          info = await this.openConnectedFlow(account.id, transferred, chooserShown, selectionWaitSeconds);
+        }
+      }
+      const updated = await this.store.requireAccount(account.id);
+      return {
+        accountId: account.id,
+        status: "connected",
+        ...(info.email ? { email: info.email } : {}),
+        ...(info.displayName ? { name: info.displayName } : {}),
+        ...(info.plan ? { plan: info.plan } : {}),
+        ...(info.credits !== undefined ? { credits: info.credits } : {}),
+        ...(info.creditsResetText ? { creditsResetText: info.creditsResetText } : {}),
+        ...(updated.browserName ? { browser: updated.browserName } : {}),
+        ...(updated.browserProfile ? { browserProfile: updated.browserProfile } : {}),
+        ...(!updated.browserProfile && match?.profiles.length ? { browserProfileCandidates: match.profiles.map((profile) => profile.name) } : {}),
+        googleChooserShown: chooserShown,
+        message: attached
+          ? "Connected to the attached browser. It stays open."
+          : "Connected. The session is saved privately; future work runs invisibly and needs no reconnecting until Google signs this account out.",
+      };
+    } catch (error) {
+      if (!accountAlreadyExisted) await this.store.removeAccountRecord(account.id);
+      throw error;
+    }
+  }
+
+  /** Opens Flow for a fresh session, waits for the workspace and records the account. */
+  private async openConnectedFlow(
+    accountId: string,
+    transferred: TransferredBrowserSession | undefined,
+    viaChooser: boolean,
+    waitSeconds: number,
+    email?: string,
+  ): Promise<AccountInfo> {
+    const account = await this.store.requireAccount(accountId);
+    const attached = account.browserMode === "attach_cdp";
+    return this.browsers.runExclusive(account.id, async () => {
+      if (!attached) await this.browsers.reset(account.id);
       const page = transferred
         ? await this.browsers.importCookies(account.id, transferred.cookies)
         : await this.browsers.pageFor(account.id);
-      const startUrl = options.chooseGoogleAccount
-        // Google rejects the Flow site as a direct AccountChooser continuation
-        // with HTTP 400. Use the supported Google Account destination, then
-        // navigate to Flow after the user selects an existing account.
-        ? `https://accounts.google.com/AccountChooser?continue=${encodeURIComponent("https://myaccount.google.com/")}`
-        : FLOW_URL;
+      const startUrl = email
+        ? `https://accounts.google.com/AccountChooser?continue=${encodeURIComponent(FLOW_URL)}&Email=${encodeURIComponent(email)}`
+        : viaChooser
+          // Google rejects the Flow site as a direct AccountChooser continuation
+          // for an unnamed account. Use the supported Google Account destination,
+          // then navigate to Flow after the user selects an existing account.
+          ? `https://accounts.google.com/AccountChooser?continue=${encodeURIComponent("https://myaccount.google.com/")}`
+          : FLOW_URL;
       await page.goto(startUrl, { waitUntil: "domcontentloaded" });
       await this.store.touchAccount(account.id);
-      const deadline = Date.now() + selectionWaitSeconds * 1_000;
-      let chooserCompleted = !options.chooseGoogleAccount;
-      let access = chooserCompleted
+      const deadline = Date.now() + waitSeconds * 1_000;
+      let chooserCompleted = !viaChooser || Boolean(email);
+      let access = chooserCompleted && !/accounts\.google\.com/i.test(page.url())
         ? await this.pageAccessState(page)
         : { signedIn: false, workspaceAvailable: false, pageKind: "signed_out" as const };
       let noWorkspaceSince: number | undefined;
       while (!access.workspaceAvailable && Date.now() < deadline) {
         await page.waitForTimeout(1_000);
+        if (email && /accounts\.google\.com/i.test(page.url())) {
+          // Pick the requested account's tile; Google's tiles carry the email.
+          const tile = page.locator(`[data-identifier="${email}" i], [data-email="${email}" i]`).first();
+          if (await tile.isVisible().catch(() => false)) await tile.click().catch(() => undefined);
+          continue;
+        }
         if (!chooserCompleted && /^https:\/\/myaccount\.google\.com(?:\/|$)/i.test(page.url())) {
           chooserCompleted = true;
+          await page.goto(FLOW_URL, { waitUntil: "domcontentloaded" });
+        }
+        if (/^https:\/\/myaccount\.google\.com(?:\/|$)/i.test(page.url())) {
           await page.goto(FLOW_URL, { waitUntil: "domcontentloaded" });
         }
         access = await this.pageAccessState(page);
@@ -183,43 +272,83 @@ export class FlowAdapter {
           ],
         );
       }
-      if (!access.workspaceAvailable && selectionWaitSeconds > 0) {
-        const message = `The existing Google session received from Chromium was not accepted by Flow within ${selectionWaitSeconds} seconds.`;
+      if (!access.workspaceAvailable) {
+        const message = `The Google session received from the browser was not accepted by Flow within ${waitSeconds} seconds.`;
         await this.store.markAccountNeedsReconnect(account.id, message);
         if (!attached) await this.browsers.reset(account.id);
-        throw new FlowError(
-          "login_required",
-          message,
-          ["Restart with flow_begin_account_connection and follow its user-confirmed two-step workflow."],
-        );
+        throw new FlowError("login_required", message, ["Restart with flow_begin_account_connection and follow its user-confirmed two-step workflow."]);
       }
-      const currentUrl = page.url();
-      if (access.workspaceAvailable) {
-        await this.openProject(page);
-        await this.ensureAgentAutoApprove(page);
-        await this.store.markAccountConnected(account.id);
+      await this.openProject(page);
+      await this.ensureAgentAutoApprove(page);
+      const info = await this.readAccountPanel(page);
+      if (email && info.email && info.email !== email) {
+        if (!attached) await this.browsers.reset(account.id);
+        return info;
       }
-      if (access.workspaceAvailable && !attached) {
+      await this.store.recordAccountInfo(account.id, info);
+      await this.store.markAccountConnected(account.id);
+      if (!attached) {
         await this.store.setHeadlessAfterLogin(account.id, true);
         await this.browsers.reset(account.id);
       }
-      return [
-        `${access.workspaceAvailable ? "Connected" : "Opened"} Google Flow account '${account.id}' (${account.label}).`,
-        account.browserMode === "attach_cdp"
-          ? `Attached to Chromium CDP: ${account.cdpUrl}`
-          : `Connected through DevGhor Flow Login Bridge (${transferred?.cookies.length ?? 0} Google session cookies transferred locally).`,
-        `Current URL: ${currentUrl}`,
-        access.workspaceAvailable
-          ? attached
-            ? "The session is signed in and ready. The attached browser remains open."
-            : "The session is signed in and ready. The temporary login window was closed; future automation runs invisibly."
-          : "The account chooser contains the accounts already signed into the normal browser; no credentials need to be entered.",
-      ].join("\n");
-      });
-    } catch (error) {
-      if (!accountAlreadyExisted) await this.store.removeAccountRecord(account.id);
-      throw error;
+      return info;
+    });
+  }
+
+  /** Reads the signed-in email, plan and Flow credits from Flow's account panel. */
+  private async readAccountPanel(page: Page): Promise<AccountInfo> {
+    const info: AccountInfo = {};
+    const label = await page.locator('a[aria-label*="@"][aria-label*="Google Account" i], a[aria-label*="@"][href*="SignOutOptions"]')
+      .first().getAttribute("aria-label").catch(() => null);
+    const labelEmail = label?.match(/\(([^()\s]+@[^()\s]+)\)/)?.[1];
+    if (labelEmail) info.email = labelEmail.toLowerCase();
+    await this.dismissOverlays(page);
+    const panel = page.locator("flow-account-panel");
+    const opener = await firstVisible([page.locator('[aria-label="Account details"]'), page.locator("flow-header [role=button] img.user-avatar")]);
+    if (opener) await opener.click().catch(() => undefined);
+    else {
+      await page.evaluate(() => {
+        const anchor = document.querySelector<HTMLElement>('a[href*="SignOutOptions"], a[aria-label*="Google Account" i]');
+        anchor?.click();
+      }).catch(() => undefined);
     }
+    await panel.locator(".user-email, .credits-count").first().waitFor({ state: "visible", timeout: 8_000 }).catch(() => undefined);
+    const text = async (selector: string): Promise<string | undefined> =>
+      (await panel.locator(selector).first().innerText({ timeout: 1_000 }).catch(() => ""))?.replace(/\s+/g, " ").trim() || undefined;
+    const panelEmail = await text(".user-email");
+    if (panelEmail?.includes("@")) info.email = panelEmail.toLowerCase();
+    const name = await text(".user-name");
+    if (name) info.displayName = name;
+    const plan = await text(".account-badge");
+    if (plan) info.plan = plan;
+    const credits = parseCredits(await text(".credits-count"));
+    if (credits !== undefined) info.credits = credits;
+    const resets = await text(".refresh-daily-label");
+    if (resets) info.creditsResetText = resets;
+    await panel.locator('button[aria-label*="Close" i]').first().click({ timeout: 1_500 }).catch(() => undefined);
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await this.dismissOverlays(page);
+    return info;
+  }
+
+  /** Re-checks a connected account: still signed in, which email, how many credits. */
+  async refreshAccountInfo(accountId: string): Promise<AccountInfo & { accountId: string; connectionStatus: string }> {
+    const account = await this.store.requireAccount(accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, false);
+      const access = await this.waitForAccessState(page, 10_000);
+      if (!access.workspaceAvailable) {
+        if (access.signedIn) await this.store.markAccountAccessUnavailable(account.id, "Flow opened its public landing page instead of the generation workspace.");
+        else await this.store.markAccountNeedsReconnect(account.id, "The saved Flow session is signed out.");
+        const updated = await this.store.requireAccount(account.id);
+        return { accountId: account.id, connectionStatus: updated.connectionStatus ?? "needs_reconnect" };
+      }
+      await this.openProject(page).catch(() => undefined);
+      const info = await this.readAccountPanel(page);
+      await this.store.recordAccountInfo(account.id, info);
+      await this.store.markAccountConnected(account.id, false);
+      return { accountId: account.id, connectionStatus: "connected", ...info };
+    });
   }
 
   async inspect(accountId?: string): Promise<UiCapabilities> {
@@ -263,6 +392,7 @@ export class FlowAdapter {
       let agentCapabilities: AgentSettingsCapabilities | undefined;
       let controlText: string[] = [];
       let promptBoxDurations: number[] = [];
+      let promptBoxOptions: UiCapabilities["promptBoxOptions"];
       if (await this.openAgentSettings(page)) {
         agentCapabilities = await this.readAgentSettings(page, durationHints);
         controlText = [
@@ -278,8 +408,9 @@ export class FlowAdapter {
         await this.promptBoxSettingsTrigger(page).click().catch(() => undefined);
         await page.waitForTimeout(500);
         const box = page.locator("flow-prompt-box-settings").last();
-        promptBoxDurations = await this.durationSliderRange(box).catch(() => []);
         controlText = await visibleText(page.locator('flow-prompt-box-settings [role="radio"], flow-prompt-box-settings button, [role="menuitem"]'));
+        promptBoxOptions = await this.readPromptBoxOptions(page).catch(() => undefined);
+        promptBoxDurations = promptBoxOptions?.video?.durationSeconds ?? await this.durationSliderRange(box).catch(() => []);
         await page.keyboard.press("Escape").catch(() => undefined);
       } else {
         const settings = await firstVisible([
@@ -314,10 +445,20 @@ export class FlowAdapter {
           aspectRatiosByMedia: agentCapabilities.ratios,
           outputCountsByMedia: agentCapabilities.outputs,
         } : {}),
-        visibleModels: unique(agentCapabilities
+        ...(promptBoxOptions?.image && promptBoxOptions.video ? {
+          promptBoxOptions,
+          models: { image: promptBoxOptions.image.models, video: promptBoxOptions.video.models },
+          aspectRatiosByMedia: { image: promptBoxOptions.image.aspectRatios, video: promptBoxOptions.video.aspectRatios },
+          outputCountsByMedia: { image: promptBoxOptions.image.outputCounts, video: promptBoxOptions.video.outputCounts },
+        } : {}),
+        visibleModels: promptBoxOptions?.image && promptBoxOptions.video
+          ? unique([...promptBoxOptions.image.models, ...promptBoxOptions.video.models].map((option) => option.label))
+          : unique(agentCapabilities
           ? [...agentCapabilities.models.image, ...agentCapabilities.models.video].map((option) => option.label)
           : controlText.filter((text) => /veo|omni|nano banana|imagen/i.test(text))),
-        visibleAspectRatios: unique(agentCapabilities
+        visibleAspectRatios: promptBoxOptions?.image && promptBoxOptions.video
+          ? unique([...promptBoxOptions.image.aspectRatios, ...promptBoxOptions.video.aspectRatios])
+          : unique(agentCapabilities
           ? [...agentCapabilities.ratios.image, ...agentCapabilities.ratios.video]
           : controlText.flatMap((text) => text.match(/\b(?:16:9|9:16|1:1|4:3|3:4)\b/g) ?? [])),
         visibleDurations: agentCapabilities?.durationSeconds
@@ -680,6 +821,89 @@ export class FlowAdapter {
     return page.locator("button:has([settingstriggercontent])").last();
   }
 
+  /**
+   * Reads what Flow's prompt-box settings offer in image and in video mode,
+   * then puts the mode back as it was. Nothing is generated.
+   */
+  private async readPromptBoxOptions(page: Page): Promise<{ image?: PromptBoxModeOptions; video?: PromptBoxModeOptions }> {
+    const box = page.locator("flow-prompt-box-settings").last();
+    const ensureOpen = async (): Promise<void> => {
+      if (await box.isVisible().catch(() => false)) return;
+      await this.dismissOverlays(page);
+      await this.promptBoxSettingsTrigger(page).click().catch(() => undefined);
+      await box.waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
+    };
+    const modeRadio = (icon: string): Locator =>
+      box.locator('[role="radio"]').filter({ has: page.locator("mat-icon, i", { hasText: new RegExp(`^${icon}$`) }) }).first();
+    const closeMenu = async (): Promise<void> => {
+      await page.keyboard.press("Escape").catch(() => undefined);
+      await page.waitForTimeout(250);
+      await ensureOpen();
+    };
+    const readMode = async (mode: MediaType): Promise<PromptBoxModeOptions> => {
+      await ensureOpen();
+      const radio = modeRadio(mode === "video" ? "videocam" : "image");
+      if (await radio.getAttribute("aria-checked").catch(() => null) !== "true") {
+        await radio.click();
+        await page.waitForTimeout(600);
+      }
+      const radioLabels = (await box.locator('[role="radio"] .toggle-text, [role="radio"] span.toggle-label').allInnerTexts())
+        .map((text) => text.replace(/\s+/g, " ").trim());
+
+      let aspectRatios = unique(radioLabels.filter((text) => /^\d+:\d+$/.test(text)));
+      const ratioMenu = box.locator("flow-aspect-ratio-menu button").first();
+      if (!aspectRatios.length && await ratioMenu.count()) {
+        await ratioMenu.click();
+        await page.waitForTimeout(300);
+        aspectRatios = unique((await page.locator('[role="menuitem"], [role="menuitemradio"]').allInnerTexts())
+          .flatMap((text) => text.match(/\b\d+:\d+\b/g) ?? []));
+        await closeMenu();
+      }
+
+      const models: PromptBoxModeOptions["models"] = [];
+      const modelButton = box.locator('button[aria-haspopup="menu"]:not(flow-aspect-ratio-menu button)').last();
+      if (await modelButton.count()) {
+        const current = normalizeCapabilityId(await modelButton.innerText());
+        await modelButton.click();
+        await page.waitForTimeout(400);
+        for (const label of await page.locator('[role="menuitem"], [role="menuitemradio"]').allInnerTexts()) {
+          const clean = cleanCapabilityLabel(label.split("\n")[0] ?? label);
+          const id = normalizeCapabilityId(clean);
+          if (id && !models.some((model) => model.id === id)) models.push({ id, label: clean, selected: id === current });
+        }
+        await closeMenu();
+      }
+
+      const outputCounts = unique(radioLabels.map((text) => parseOutputCount(text)).filter((value): value is number => value !== undefined).map(String))
+        .map(Number);
+      const thinkingCount = await box.locator('flow-toggles[aria-label="Thinking level"] [role="radio"]').count();
+      const durations = mode === "video" ? await this.durationSliderRange(box).catch(() => []) : [];
+      const cost = (await page.locator("flow-credit-cost-label").first().innerText({ timeout: 1_000 }).catch(() => "")).replace(/\s+/g, " ").trim();
+      return {
+        models,
+        aspectRatios,
+        outputCounts,
+        ...(thinkingCount ? { thinkingLevels: THINKING_LEVELS.slice(0, thinkingCount) } : {}),
+        ...(durations.length ? { durationSeconds: durations } : {}),
+        ...(cost ? { creditCostLabel: cost } : {}),
+      };
+    };
+
+    await ensureOpen();
+    const startedInVideo = await modeRadio("videocam").getAttribute("aria-checked").catch(() => null) === "true";
+    const result: { image?: PromptBoxModeOptions; video?: PromptBoxModeOptions } = {};
+    const image = await readMode("image").catch(() => undefined);
+    const video = await readMode("video").catch(() => undefined);
+    if (image) result.image = image;
+    if (video) result.video = video;
+    if (!startedInVideo) {
+      await ensureOpen();
+      await modeRadio("image").click().catch(() => undefined);
+      await page.waitForTimeout(300);
+    }
+    return result;
+  }
+
   private async usesPromptBoxSettings(page: Page): Promise<boolean> {
     return Boolean(await firstVisible([this.promptBoxSettingsTrigger(page)]));
   }
@@ -768,6 +992,19 @@ export class FlowAdapter {
 
     if (request.mediaType === "video" && request.durationSeconds) {
       await this.setPromptBoxDuration(page, box, request.durationSeconds);
+    }
+
+    if (request.mediaType === "image" && request.thinkingLevel) {
+      // Picked by position (Low, Medium, High), so it works in any UI language.
+      const levels = box.locator('flow-toggles[aria-label="Thinking level"] [role="radio"]');
+      const index = THINKING_LEVELS.indexOf(request.thinkingLevel);
+      if (!(await levels.count()) || index >= await levels.count()) {
+        throw new FlowError("unsupported_option", "Flow does not offer a thinking level for this image model.");
+      }
+      if (await levels.nth(index).getAttribute("aria-checked") !== "true") {
+        await levels.nth(index).click();
+        await page.waitForTimeout(300);
+      }
     }
 
     await choose(radioByText(box, new RegExp(`^\\s*x${request.outputs}\\s*$`)), "output count", radioTexts);

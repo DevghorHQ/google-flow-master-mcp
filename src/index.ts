@@ -13,7 +13,8 @@ import { FlowStore } from "./store.js";
 import { reviewVideo } from "./review.js";
 import { PRE_SUBMIT_ERROR_CODES, SafetyGate, type Preparation, type UsageSummary } from "./safety.js";
 import { readdir } from "node:fs/promises";
-import type { FlowJob, GenerationRequest, UiCapabilities } from "./types.js";
+import { THINKING_LEVELS, type AccountRecord, type FlowJob, type GenerationRequest, type MediaDefaults, type UiCapabilities } from "./types.js";
+import { CONNECTION_RECORD_FILE } from "./store.js";
 
 const store = new FlowStore();
 await store.initialize();
@@ -25,9 +26,57 @@ await cookieBridge.start();
 const flow = new FlowAdapter(store, browsers, cookieBridge);
 const extensionDirectory = fileURLToPath(new URL("../extension/", import.meta.url));
 
+function accountSummary(account: AccountRecord, defaultAccountId?: string) {
+  return {
+    id: account.id,
+    ...(account.email ? { email: account.email } : {}),
+    ...(account.displayName ? { name: account.displayName } : {}),
+    ...(account.plan ? { plan: account.plan } : {}),
+    ...(account.credits !== undefined ? { credits: account.credits } : {}),
+    ...(account.creditsResetText ? { creditsResetText: account.creditsResetText } : {}),
+    ...(account.creditsCheckedAt ? { creditsCheckedAt: account.creditsCheckedAt } : {}),
+    ...(account.browserName ? { browserName: account.browserName } : {}),
+    ...(account.browserProfile ? { browserProfile: account.browserProfile } : {}),
+    ...(!account.browserProfile && account.browserProfileCandidates?.length ? { browserProfileCandidates: account.browserProfileCandidates } : {}),
+    connectionStatus: account.connectionStatus ?? "unverified",
+    isDefault: account.id === defaultAccountId,
+  };
+}
+
+cookieBridge.setHooks({
+  accounts: async () => {
+    const file = await store.listAccounts();
+    return file.accounts.map((account) => accountSummary(account, file.defaultAccountId));
+  },
+  refresh: async (email) => {
+    const account = await store.findAccountByEmail(email);
+    if (!account) throw new FlowError("account_not_found", `${email} is not connected to Flow Master yet.`);
+    await flow.refreshAccountInfo(account.id);
+    const file = await store.listAccounts();
+    return accountSummary(await store.requireAccount(account.id), file.defaultAccountId);
+  },
+});
+
+/** Fills settings the request left out from the user's saved defaults. */
+async function withDefaults(mediaType: "image" | "video", input: { model?: string | undefined; aspectRatio?: string | undefined; outputs?: number | undefined; thinkingLevel?: string | undefined; durationSeconds?: number | undefined }) {
+  const preferences = await store.getPreferences();
+  const saved: MediaDefaults = (mediaType === "image" ? preferences.imageDefaults : preferences.videoDefaults) ?? {};
+  const model = input.model ?? saved.model;
+  const aspectRatio = input.aspectRatio ?? saved.aspectRatio;
+  const thinkingLevel = mediaType === "image" ? input.thinkingLevel ?? saved.thinkingLevel : undefined;
+  const durationSeconds = mediaType === "video" ? input.durationSeconds ?? saved.durationSeconds : undefined;
+  return {
+    outputs: input.outputs ?? saved.outputs ?? 1,
+    ...(model && model !== "ui-default" ? { model } : {}),
+    ...(aspectRatio && aspectRatio !== "ui-default" ? { aspectRatio } : {}),
+    ...(thinkingLevel ? { thinkingLevel: thinkingLevel as (typeof THINKING_LEVELS)[number] } : {}),
+    ...(durationSeconds ? { durationSeconds } : {}),
+  };
+}
+
 const server = new McpServer({
   name: "flow-master",
-  version: "1.1.1",
+  version: "1.2.0",
   description: "Automates Google Flow through user-owned, persistent Chromium sessions and saves generated media locally.",
 }, {
   instructions: FLOW_AGENT_INSTRUCTIONS,
@@ -49,6 +98,8 @@ function prepared({ preparation, usage }: { preparation: Preparation; usage: Usa
       action: preparation.kind === "upscale" ? `upscale job ${preparation.upscale?.jobId} to ${preparation.upscale?.factor}` : `${units} ${preparation.mediaType}(s)`,
       model: preparation.request?.model ?? "ui-default",
       aspectRatio: preparation.request?.aspectRatio ?? "ui-default",
+      ...(preparation.request?.durationSeconds ? { durationSeconds: preparation.request.durationSeconds } : {}),
+      ...(preparation.request?.thinkingLevel ? { thinkingLevel: preparation.request.thinkingLevel } : {}),
       prompt: preparation.request?.prompt,
       estimatedCredits: preparation.estimatedCredits ?? "unknown (add your prices to estimatedCredits in policy.json)",
       leftTodayAfterThis: preparation.kind === "upscale"
@@ -141,6 +192,9 @@ server.registerTool(
           "Make a 10-second 9:16 promo video for my shop and save it in D:\\Ads.",
           "Make a 4:5 Facebook ad image with Nano Banana for my coaching centre, with the headline 'Learn Web Design'.",
           "Generate a vertical 9:16 image with Nano Banana using this reference image.",
+          "Set up Google Flow with my Brave browser and two Gmail accounts, and keep the record in D:\\Projects\\Ads.",
+          "Which of my Flow accounts has the most credits left?",
+          "Change my image defaults to Nano Banana, 4:5, two outputs, high thinking.",
           "Inspect my Flow account and tell me which models, ratios, durations, output counts, and upscales are available.",
           "Upscale the last generated video to the highest option my Flow account currently offers.",
           "Download the finished clip into my Remotion public/generated/flow folder.",
@@ -169,14 +223,20 @@ server.registerTool(
       const accounts = await store.listAccounts();
       const connectedAccountIds = accounts.accounts.filter((account) => account.connectionStatus === "connected").map((account) => account.id);
       const readyForGeneration = Boolean(accounts.defaultAccountId && connectedAccountIds.includes(accounts.defaultAccountId));
+      const preferences = await store.getPreferences();
       return ok({
-        ...accounts,
+        defaultAccountId: accounts.defaultAccountId,
+        accounts: accounts.accounts.map((account) => accountSummary(account, accounts.defaultAccountId)),
+        accountSelection: preferences.accountSelection ?? "ask",
+        setupSaved: Boolean(preferences.imageDefaults || preferences.videoDefaults || preferences.recordDirectory),
         connectedAccountIds,
         readyForGeneration,
         connectionRequired: !readyForGeneration,
         agentInstruction: readyForGeneration
-          ? `ACCOUNT IS ALREADY CONNECTED. Use '${accounts.defaultAccountId}'. Call flow_inspect_account next. DO NOT call flow_begin_account_connection, flow_complete_account_connection, flow_login_bridge_status, PowerShell, or browser/computer-use tools.`
-          : "No verified default account exists. Call flow_begin_account_connection, STOP and tell the user to click Connect Flow in the extension, then wait for their reply before calling flow_complete_account_connection.",
+          ? connectedAccountIds.length > 1 && (preferences.accountSelection ?? "ask") === "ask"
+            ? `Several accounts are connected. Call flow_account_overview and let the user pick one (default '${accounts.defaultAccountId}'). DO NOT reconnect or use browser/computer-use tools.`
+            : `ACCOUNT IS ALREADY CONNECTED. Use '${accounts.defaultAccountId}'. Call flow_inspect_account next. DO NOT call flow_begin_account_connection, flow_complete_account_connection, flow_login_bridge_status, PowerShell, or browser/computer-use tools.`
+          : "No verified account exists. Call flow_setup_status and walk the user through its checklist; it starts with flow_begin_account_connection.",
       });
     } catch (error) {
       return failed(error);
@@ -195,6 +255,138 @@ server.registerTool(
   async () => {
     try {
       return ok(cookieBridge.status());
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_setup_status",
+  {
+    title: "Show Flow Master Setup Checklist",
+    description: `Read-only. Call it on first use and whenever readyForGeneration=false or the user wants to add a browser/email or change defaults. Returns the onboarding checklist (which browser, profile and emails to connect; where to keep the record; account choice; image and video defaults) with what is done and what to ask next. ${FLOW_TOOL_GUARD}`,
+    inputSchema: {},
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async () => {
+    try {
+      const file = await store.listAccounts();
+      const preferences = await store.getPreferences();
+      const connected = file.accounts.filter((account) => account.connectionStatus === "connected");
+      const bridge = cookieBridge.status();
+      const steps = [
+        { step: "Ask the user which browser(s), profile(s) and Google email(s) they want to use for Flow", done: connected.length > 0 },
+        { step: "Install DevGhor Flow Login Bridge in each of those browsers (Load unpacked: extensionDirectory) and pin it", done: Boolean(bridge.lastExtensionContactAt) || connected.length > 0 },
+        { step: "Connect each email: flow_begin_account_connection, user clicks Connect Google Flow in the popup, then flow_complete_account_connection", done: connected.length > 0 },
+        { step: "Know which browser profile each account came from (ask the user when several match)", done: connected.length > 0 && connected.every((account) => account.browserProfile) },
+        { step: "Choose the folder for the connection record (flow-connections.json), usually where generated files are saved", done: Boolean(preferences.recordDirectory) },
+        { step: "Choose how to pick the account for each job: ask every time, or the one with the most credits", done: Boolean(preferences.accountSelection) },
+        { step: "Choose image defaults: model, aspect ratio, number of outputs, thinking level (options and cost from flow_inspect_account)", done: Boolean(preferences.imageDefaults?.model) },
+        { step: "Choose video defaults: model, aspect ratio, number of outputs (and length)", done: Boolean(preferences.videoDefaults?.model) },
+      ];
+      const next = steps.find((item) => !item.done);
+      return ok({
+        setupComplete: !next,
+        checklist: steps,
+        nextStep: next?.step,
+        accounts: file.accounts.map((account) => accountSummary(account, file.defaultAccountId)),
+        preferences,
+        ...(preferences.recordDirectory ? { recordFile: `${preferences.recordDirectory.replace(/[\\/]+$/, "")}${process.platform === "win32" ? "\\" : "/"}${CONNECTION_RECORD_FILE}` } : {}),
+        extensionDirectory,
+        defaultBrowserNeeded: false,
+        agentInstruction: next
+          ? "Show the checklist to the user in their language as a short numbered list, then do the first unfinished step. Ask the questions as choices. For defaults, call flow_inspect_account and offer only its promptBoxOptions, with each mode's creditCostLabel, then save with flow_save_setup. The browser never needs to be the system default."
+          : "Setup is complete. Continue with the user's request.",
+      });
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_save_setup",
+  {
+    title: "Save Flow Master Setup Choices",
+    description: `Saves the user's own choices: record folder, account-choice rule, image and video defaults, and the browser profile of an account. Only save what the user chose in this conversation. Writes flow-connections.json (no cookies or passwords) into the record folder. ${FLOW_TOOL_GUARD}`,
+    inputSchema: {
+      recordDirectory: z.string().optional().describe("Absolute folder for flow-connections.json, as the user chose."),
+      accountSelection: z.enum(["ask", "most_credits"]).optional().describe("ask: ask the user which connected account to use for each new task. most_credits: use the connected account with the most Flow credits."),
+      imageDefaults: z.object({
+        model: z.string().optional(),
+        aspectRatio: z.string().regex(/^\d+:\d+$/).optional(),
+        outputs: z.number().int().min(1).max(4).optional(),
+        thinkingLevel: z.enum(THINKING_LEVELS).optional(),
+      }).optional().describe("Image defaults from flow_inspect_account promptBoxOptions.image."),
+      videoDefaults: z.object({
+        model: z.string().optional(),
+        aspectRatio: z.string().regex(/^\d+:\d+$/).optional(),
+        outputs: z.number().int().min(1).max(4).optional(),
+        durationSeconds: z.number().int().min(1).max(120).optional(),
+      }).optional().describe("Video defaults from flow_inspect_account promptBoxOptions.video."),
+      accountProfiles: z.array(z.object({
+        accountId: z.string().min(1).max(48),
+        profile: z.string().min(1).max(100),
+      })).optional().describe("The browser profile name the user said each account was connected from."),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async ({ recordDirectory, accountSelection, imageDefaults, videoDefaults, accountProfiles }) => {
+    try {
+      for (const entry of accountProfiles ?? []) {
+        await store.requireAccount(entry.accountId);
+        await store.updateAccountDetails(entry.accountId, { browserProfile: entry.profile, browserProfileCandidates: [] });
+      }
+      const defined = <T extends object>(value: T): T => Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as T;
+      const preferences = await store.savePreferences({
+        ...(recordDirectory ? { recordDirectory: requireAbsoluteDirectory(recordDirectory, "recordDirectory") } : {}),
+        ...(accountSelection ? { accountSelection } : {}),
+        ...(imageDefaults ? { imageDefaults: defined(imageDefaults) as MediaDefaults } : {}),
+        ...(videoDefaults ? { videoDefaults: defined(videoDefaults) as MediaDefaults } : {}),
+      });
+      const recordFile = await store.writeConnectionRecord();
+      return ok({ saved: true, preferences, ...(recordFile ? { recordFile } : {}) });
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_account_overview",
+  {
+    title: "Compare Connected Flow Accounts and Credits",
+    description: `Checks every connected account in Flow (still signed in, email, plan, credits left, reset time) and recommends one by the user's rule. Spends nothing. Use it before a new task when several accounts are connected: with accountSelection=ask, show the list and let the user pick; with most_credits, use recommendedAccountId. Never use it to move to another account because a daily limit was hit. ${FLOW_TOOL_GUARD}`,
+    inputSchema: {
+      refresh: z.boolean().default(true).describe("true reads live credits from Flow (a few seconds per account); false returns the last known values."),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ refresh }) => {
+    try {
+      const before = await store.listAccounts();
+      const problems: Array<{ accountId: string; error: string }> = [];
+      if (refresh) {
+        for (const account of before.accounts.filter((item) => item.connectionStatus === "connected")) {
+          await flow.refreshAccountInfo(account.id).catch((error) => problems.push({ accountId: account.id, error: errorText(error) }));
+        }
+      }
+      const file = await store.listAccounts();
+      const preferences = await store.getPreferences();
+      const connected = file.accounts.filter((account) => account.connectionStatus === "connected");
+      const ranked = [...connected].sort((left, right) => (right.credits ?? -1) - (left.credits ?? -1));
+      return ok({
+        accountSelection: preferences.accountSelection ?? "ask",
+        accounts: ranked.map((account) => accountSummary(account, file.defaultAccountId)),
+        otherAccounts: file.accounts.filter((account) => account.connectionStatus !== "connected").map((account) => accountSummary(account, file.defaultAccountId)),
+        recommendedAccountId: ranked[0]?.id,
+        defaultAccountId: file.defaultAccountId,
+        ...(problems.length ? { problems } : {}),
+        agentInstruction: (preferences.accountSelection ?? "ask") === "ask" && connected.length > 1
+          ? "Show the accounts with their credits and ask the user which one to use; pass its id as accountId."
+          : "Use recommendedAccountId (or the only connected account) as accountId.",
+      });
     } catch (error) {
       return failed(error);
     }
@@ -228,7 +420,7 @@ server.registerTool(
           agentInstruction: `Use connected account '${connectedDefault.id}'. DO NOT ask the user to reconnect and DO NOT run browser or process diagnostics.`,
         });
       }
-      const connection = cookieBridge.armForSession(300);
+      const connection = cookieBridge.armForSession(900);
       const { connectionId, ...bridge } = connection;
       return ok({
         status: "USER_ACTION_REQUIRED",
@@ -238,15 +430,15 @@ server.registerTool(
         bridge,
         extensionDirectory,
         userMessage: [
-          "Open your normal Chromium browser—the one where your Google accounts are already signed in.",
-          "Open the DevGhor Flow Login Bridge extension.",
-          "Click Connect Flow.",
-          "Wait until the popup says: Session sent.",
+          "Open the browser (Chrome, Brave, Edge, Opera, Vivaldi…) and the profile where the Google email you want for Flow is signed in. It does not need to be your default browser.",
+          "Click the pinned DevGhor Flow Login Bridge icon (the Google Flow logo). If it is not installed in that browser yet, load the extension folder below with 'Load unpacked' on its extensions page.",
+          "In 'Google account to use for Flow', pick that email, then click Connect Google Flow.",
+          "Wait until the popup says: Session sent. To add more emails or browsers, repeat this in each one now.",
           "Return here and say: connected.",
         ],
         nextTool: "flow_complete_account_connection",
         connectedAccountIds: accounts.accounts.filter((account) => account.connectionStatus === "connected").map((account) => account.id),
-        agentInstruction: "STOP NOW. Show userMessage to the user in their language and wait for their reply. Preserve connectionId, but do not call flow_complete_account_connection in this turn.",
+        agentInstruction: "STOP NOW. Show userMessage to the user in their language (with extensionDirectory if they still need to install it) and wait for their reply. Preserve connectionId, but do not call flow_complete_account_connection in this turn.",
       });
     } catch (error) {
       return failed(error);
@@ -258,26 +450,50 @@ server.registerTool(
   "flow_complete_account_connection",
   {
     title: "Complete Google Flow Account Connection",
-    description: `SECOND CONNECTION STEP. Call only after the user confirms they clicked Connect Flow and the extension popup says Session sent. Before calling, tell the user that a temporary Google chooser will open and they should click the desired existing account. Requires the begin-step connectionId and explicit user confirmation; if the session was not sent it fails immediately instead of blocking. ${FLOW_TOOL_GUARD}`,
+    description: `SECOND CONNECTION STEP. Call only after the user confirms the extension popup says Session sent. Connects every session sent in this connection window (one per browser/email); the email picked in the popup is selected invisibly and verified, and Google's chooser window opens only if that fails. Returns each account's email, plan, credits, browser and profile; when browserProfileCandidates is present, ask the user which profile it was and save it with flow_save_setup. ${FLOW_TOOL_GUARD}`,
     inputSchema: {
       connectionId: z.string().uuid().describe("Required token returned by flow_begin_account_connection. Never invent or reuse it."),
       userConfirmedSessionSent: z.literal(true).describe("Must be true only after the user explicitly says the extension popup displayed Session sent."),
       accountId: accountId.optional().describe("Optional local ID. Omit for the simplest setup; a safe ID is created automatically."),
-      label: z.string().max(100).optional().describe("Optional local label. Omit to use the transferred Chromium profile name."),
+      label: z.string().max(100).optional().describe("Optional local label. Omit to use the account's email."),
+      email: z.string().email().optional().describe("Connect only the session sent for this email. Omit to connect every session sent in this window."),
       chooseGoogleAccount: z.boolean().default(true).describe("Keep true to show Google's chooser populated with the transferred existing accounts."),
       waitForAccountSelectionSeconds: z.number().int().min(30).max(900).default(300).describe("Time for the user to click an existing account in the temporary Google chooser and for Flow to load."),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
-  async ({ connectionId, accountId: id, label, chooseGoogleAccount, waitForAccountSelectionSeconds }) => {
+  async ({ connectionId, accountId: id, label, email, chooseGoogleAccount, waitForAccountSelectionSeconds }) => {
     try {
       cookieBridge.assertSessionReady(connectionId);
-      return ok(await flow.connectAccount(id, label, {
-        browserMode: "extension",
-        chooseGoogleAccount,
-        waitForBridgeSeconds: 1,
-        waitForAccountSelectionSeconds,
-      }));
+      const sessions = cookieBridge.takeSessions(email);
+      if (!sessions.length) throw new FlowError("login_required", `No session was sent for ${email}.`);
+      if (id && sessions.length > 1) throw new FlowError("validation_error", "accountId can name only one account; pass email as well to pick one session.");
+      const results: unknown[] = [];
+      for (const session of sessions) {
+        try {
+          results.push(await flow.connectSession(session, {
+            browserMode: "extension",
+            chooseGoogleAccount,
+            waitForAccountSelectionSeconds,
+            ...(id ? { accountId: id } : {}),
+            ...(label ? { label } : {}),
+          }));
+        } catch (error) {
+          results.push({ email: session.account?.email, browser: session.browser?.name, status: "failed", error: errorText(error) });
+        }
+      }
+      const preferences = await store.getPreferences();
+      const recordFile = await store.writeConnectionRecord();
+      return ok({
+        results,
+        ...(recordFile ? { recordFile } : {}),
+        agentInstruction: [
+          "Tell the user, in their language, which emails are connected with their credits.",
+          "If a result has browserProfileCandidates, ask which of those profiles they used and save it with flow_save_setup (accountProfiles).",
+          preferences.recordDirectory ? "" : "Ask where to keep the connection record (an absolute folder, usually where generated files are saved) and save it with flow_save_setup.",
+          "If setup is not complete, continue with flow_setup_status.",
+        ].filter(Boolean).join(" "),
+      });
     } catch (error) {
       return failed(error);
     }
@@ -310,10 +526,10 @@ server.registerTool(
       accountId: connectedAccountId,
       prompt: z.string().min(3).max(20_000).describe("Video prompt in any language, describing subject, action, setting, camera, lighting, style, and audio as desired."),
       flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, the current project is reused or a new project is created."),
-      model: z.string().default("ui-default").describe("Normalized video model ID returned by flow_inspect_account, e.g. omni-flash, veo-3-1-lite, veo-3-1-fast, or veo-3-1-quality. Exact visible labels are also accepted. Use ui-default to keep the selected model."),
-      aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).default("ui-default").describe("Exact video aspect ratio returned by flow_inspect_account, or ui-default."),
-      durationSeconds: z.number().int().min(1).max(120).optional().describe("Requested clip length only when flow_inspect_account reports that exact value in visibleDurations. Omit when the current Flow Agent UI exposes no duration control."),
-      outputs: z.number().int().min(1).max(4).default(1).describe("Number of generated video outputs requested from Flow. Credits are typically charged per generation."),
+      model: z.string().optional().describe("Normalized video model ID returned by flow_inspect_account, e.g. omni-1-2-flash or veo-3-1-fast. Omit to use the user's saved video default (flow_save_setup), else Flow's current model; ui-default keeps Flow's current model."),
+      aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).optional().describe("Exact video aspect ratio returned by flow_inspect_account. Omit to use the saved video default."),
+      durationSeconds: z.number().int().min(1).max(120).optional().describe("Clip length; only a value flow_inspect_account reports in visibleDurations. Omit to use the saved default, else Flow's current length."),
+      outputs: z.number().int().min(1).max(4).optional().describe("Number of videos. Omit to use the saved default (else 1). Credits are charged per output."),
       referenceFiles,
       upscale: upscale.default("none"),
       outputDirectory,
@@ -326,20 +542,18 @@ server.registerTool(
   async (input) => {
     try {
       const account = await store.requireConnectedAccount(input.accountId);
+      const settings = await withDefaults("video", input);
       const request: GenerationRequest = {
         accountId: account.id,
         mediaType: "video",
         prompt: input.prompt,
-        outputs: input.outputs,
+        ...settings,
         referenceFiles: assertExistingFiles(input.referenceFiles),
         upscale: input.upscale,
         outputDirectory: requireAbsoluteDirectory(input.outputDirectory),
         download: input.download,
         timeoutSeconds: input.timeoutSeconds,
         ...(input.flowProject ? { flowProject: input.flowProject } : {}),
-        ...(input.model !== "ui-default" ? { model: input.model } : {}),
-        ...(input.aspectRatio !== "ui-default" ? { aspectRatio: input.aspectRatio } : {}),
-        ...(input.durationSeconds ? { durationSeconds: input.durationSeconds } : {}),
         ...(input.fileName ? { fileName: input.fileName } : {}),
       };
       return ok(await prepared(await gate.prepareGeneration(request)));
@@ -358,9 +572,10 @@ server.registerTool(
       accountId: connectedAccountId,
       prompt: z.string().min(3).max(20_000).describe("Detailed image prompt or edit instruction in any language."),
       flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, the current project is reused or a new project is created."),
-      model: z.string().default("ui-default").describe("Normalized image model ID returned by flow_inspect_account, e.g. nano-banana-pro, nano-banana-2, or nano-banana-2-lite. Exact visible labels are also accepted. Use ui-default to keep the selected model."),
-      aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).default("ui-default").describe("Exact image aspect ratio returned by flow_inspect_account, or ui-default."),
-      outputs: z.number().int().min(1).max(4).default(1).describe("Number of image outputs requested."),
+      model: z.string().optional().describe("Normalized image model ID returned by flow_inspect_account, e.g. nano-banana-3. Omit to use the user's saved image default (flow_save_setup), else Flow's current model; ui-default keeps Flow's current model."),
+      aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).optional().describe("Exact image aspect ratio returned by flow_inspect_account. Omit to use the saved image default."),
+      outputs: z.number().int().min(1).max(4).optional().describe("Number of images. Omit to use the saved default (else 1)."),
+      thinkingLevel: z.enum(THINKING_LEVELS).optional().describe("Image thinking level (low, medium, high) when flow_inspect_account lists thinkingLevels for the image model. Omit to use the saved default, else Flow's current level."),
       referenceFiles,
       outputDirectory,
       fileName: z.string().max(120).optional().describe("Optional safe file stem. The job ID and downloaded extension are added automatically."),
@@ -372,19 +587,18 @@ server.registerTool(
   async (input) => {
     try {
       const account = await store.requireConnectedAccount(input.accountId);
+      const settings = await withDefaults("image", input);
       const request: GenerationRequest = {
         accountId: account.id,
         mediaType: "image",
         prompt: input.prompt,
-        outputs: input.outputs,
+        ...settings,
         referenceFiles: assertExistingFiles(input.referenceFiles),
         upscale: "none",
         outputDirectory: requireAbsoluteDirectory(input.outputDirectory),
         download: input.download,
         timeoutSeconds: input.timeoutSeconds,
         ...(input.flowProject ? { flowProject: input.flowProject } : {}),
-        ...(input.model !== "ui-default" ? { model: input.model } : {}),
-        ...(input.aspectRatio !== "ui-default" ? { aspectRatio: input.aspectRatio } : {}),
         ...(input.fileName ? { fileName: input.fileName } : {}),
       };
       return ok(await prepared(await gate.prepareGeneration(request)));

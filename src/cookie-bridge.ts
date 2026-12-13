@@ -1,16 +1,52 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { FlowError } from "./errors.js";
-import type { TransferredBrowserSession, TransferredCookie } from "./types.js";
+import type { BrowserIdentity, SelectedGoogleAccount, TransferredBrowserSession, TransferredCookie } from "./types.js";
 
 const DEFAULT_PORTS = Array.from({ length: 10 }, (_, index) => 37_421 + index);
 const MAX_BODY_BYTES = 5 * 1024 * 1024;
-const SESSION_TTL_MS = 2 * 60 * 1000;
+const SESSION_TTL_MS = 15 * 60 * 1000;
 
-interface Waiter {
-  resolve: (session: TransferredBrowserSession) => void;
-  reject: (error: FlowError) => void;
-  timer: NodeJS.Timeout;
+/** What the popup shows for each account the server knows. */
+export interface BridgeAccountSummary {
+  id: string;
+  email?: string;
+  plan?: string;
+  credits?: number;
+  creditsResetText?: string;
+  browserName?: string;
+  browserProfile?: string;
+  connectionStatus?: string;
+  isDefault?: boolean;
+}
+
+export interface BridgeHooks {
+  accounts?: () => Promise<BridgeAccountSummary[]>;
+  /** Re-checks one connected account in Flow and returns its new summary. */
+  refresh?: (email: string) => Promise<BridgeAccountSummary>;
+}
+
+function validateBrowser(value: unknown): BrowserIdentity | undefined {
+  if (typeof value === "string") return { name: value.slice(0, 60) };
+  if (!value || typeof value !== "object") return undefined;
+  const browser = value as Record<string, unknown>;
+  if (typeof browser.name !== "string") return undefined;
+  return {
+    name: browser.name.slice(0, 60),
+    ...(typeof browser.version === "string" ? { version: browser.version.slice(0, 20) } : {}),
+    ...(typeof browser.userAgent === "string" ? { userAgent: browser.userAgent.slice(0, 300) } : {}),
+  };
+}
+
+function validateAccount(value: unknown): SelectedGoogleAccount | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const account = value as Record<string, unknown>;
+  if (typeof account.email !== "string" || !/^[^\s@]{1,64}@[^\s@]{1,190}$/.test(account.email)) return undefined;
+  return {
+    email: account.email.toLowerCase(),
+    ...(typeof account.name === "string" ? { name: account.name.slice(0, 100) } : {}),
+    ...(typeof account.index === "number" && Number.isInteger(account.index) && account.index >= 0 && account.index < 100 ? { index: account.index } : {}),
+  };
 }
 
 function isExtensionOrigin(origin: string | undefined): boolean {
@@ -55,13 +91,19 @@ function validateCookies(value: unknown): TransferredCookie[] {
 export class CookieBridge {
   private server: Server | undefined;
   private port: number | undefined;
-  private readonly waiters: Waiter[] = [];
-  private queued: TransferredBrowserSession | undefined;
+  /** Sessions sent by the extension, one per browser account, newest last. */
+  private queued: TransferredBrowserSession[] = [];
   private armedUntil = 0;
   private armedAt = 0;
   private connectionId: string | undefined;
+  private lastExtensionContactAt: string | undefined;
+  private hooks: BridgeHooks = {};
 
   constructor(private readonly candidatePorts: number[] = DEFAULT_PORTS) {}
+
+  setHooks(hooks: BridgeHooks): void {
+    this.hooks = hooks;
+  }
 
   async start(): Promise<number> {
     if (this.server && this.port) return this.port;
@@ -86,18 +128,39 @@ export class CookieBridge {
     throw new FlowError("browser_error", `DevGhor Flow login bridge could not bind localhost ports ${this.candidatePorts.join(", ")}.`);
   }
 
-  status(): { running: boolean; port?: number; waitingForBrowser: boolean; queuedSession: boolean; connectionRequestedAt?: string } {
+  private fresh(): TransferredBrowserSession[] {
+    this.queued = this.queued.filter((session) => Date.now() - Date.parse(session.receivedAt) <= SESSION_TTL_MS);
+    return this.queued;
+  }
+
+  status(): {
+    running: boolean;
+    port?: number;
+    waitingForBrowser: boolean;
+    queuedSession: boolean;
+    queuedSessions: Array<{ email?: string; browserName?: string; receivedAt: string }>;
+    connectionRequestedAt?: string;
+    lastExtensionContactAt?: string;
+  } {
     const armed = this.armedUntil > Date.now();
+    const queued = this.fresh();
     return {
       running: Boolean(this.server),
       ...(this.port ? { port: this.port } : {}),
-      waitingForBrowser: this.waiters.length > 0 || armed,
-      queuedSession: Boolean(this.queued && Date.now() - Date.parse(this.queued.receivedAt) <= SESSION_TTL_MS),
+      waitingForBrowser: armed,
+      queuedSession: queued.length > 0,
+      queuedSessions: queued.map((session) => ({
+        ...(session.account?.email ? { email: session.account.email } : {}),
+        ...(session.browser?.name ? { browserName: session.browser.name } : {}),
+        receivedAt: session.receivedAt,
+      })),
       ...(armed && this.armedAt ? { connectionRequestedAt: new Date(this.armedAt).toISOString() } : {}),
+      ...(this.lastExtensionContactAt ? { lastExtensionContactAt: this.lastExtensionContactAt } : {}),
     };
   }
 
-  armForSession(timeoutSeconds = 300): ReturnType<CookieBridge["status"]> & { connectionId: string } {
+  /** Opens a connection window; any number of browsers may send a session in it. */
+  armForSession(timeoutSeconds = 900): ReturnType<CookieBridge["status"]> & { connectionId: string } {
     this.armedAt = Date.now();
     this.armedUntil = Date.now() + timeoutSeconds * 1_000;
     this.connectionId = randomUUID();
@@ -112,52 +175,33 @@ export class CookieBridge {
         ["Restart with flow_begin_account_connection and use the connectionId it returns."],
       );
     }
-    if (!this.queued || Date.now() - Date.parse(this.queued.receivedAt) > SESSION_TTL_MS) {
+    if (!this.fresh().length) {
       throw new FlowError(
         "login_required",
-        "DevGhor Flow Login Bridge has not sent the browser session for this connection yet.",
-        ["Stop and tell the user to open DevGhor Flow Login Bridge, click Connect Flow, wait for Session sent, and reply connected."],
+        "DevGhor Flow Login Bridge has not sent a browser session for this connection yet.",
+        ["Stop and tell the user to open DevGhor Flow Login Bridge, pick the Google account, click Connect Google Flow, wait for Session sent, and reply connected."],
       );
     }
   }
 
-  async waitForSession(timeoutSeconds: number): Promise<TransferredBrowserSession> {
-    await this.start();
-    if (this.queued && Date.now() - Date.parse(this.queued.receivedAt) <= SESSION_TTL_MS) {
-      const session = this.queued;
-      this.queued = undefined;
+  /** Hands over the waiting sessions (only the one for `email` when given). */
+  takeSessions(email?: string): TransferredBrowserSession[] {
+    const wanted = email?.toLowerCase();
+    const taken = this.fresh().filter((session) => !wanted || session.account?.email === wanted);
+    this.queued = this.queued.filter((session) => !taken.includes(session));
+    if (!this.queued.length) {
       this.armedUntil = 0;
       this.armedAt = 0;
       this.connectionId = undefined;
-      return session;
     }
-    this.queued = undefined;
-    return new Promise((resolve, reject) => {
-      const waiter: Waiter = {
-        resolve,
-        reject,
-        timer: setTimeout(() => {
-          const index = this.waiters.indexOf(waiter);
-          if (index >= 0) this.waiters.splice(index, 1);
-          reject(new FlowError(
-            "login_required",
-            `No browser session arrived from the DevGhor Flow Login Bridge within ${timeoutSeconds} seconds.`,
-            ["Click the DevGhor Flow Login Bridge extension in the normal browser, then click Connect Flow."],
-          ));
-        }, timeoutSeconds * 1_000),
-      };
-      this.waiters.push(waiter);
-    });
+    return taken;
   }
 
   async close(): Promise<void> {
-    for (const waiter of this.waiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.reject(new FlowError("browser_error", "DevGhor Flow login bridge stopped while waiting for the browser."));
-    }
     this.armedUntil = 0;
     this.armedAt = 0;
     this.connectionId = undefined;
+    this.queued = [];
     if (!this.server) return;
     const server = this.server;
     this.server = undefined;
@@ -181,8 +225,21 @@ export class CookieBridge {
       response.writeHead(204).end();
       return;
     }
+    if (origin) this.lastExtensionContactAt = new Date().toISOString();
     if (request.method === "GET" && request.url === "/status") {
-      this.json(response, 200, this.status());
+      const accounts = await this.hooks.accounts?.().catch(() => []) ?? [];
+      this.json(response, 200, { ...this.status(), accounts });
+      return;
+    }
+    if (request.method === "POST" && request.url === "/refresh") {
+      try {
+        const parsed = JSON.parse(await this.readBody(request)) as Record<string, unknown>;
+        const email = typeof parsed.email === "string" ? parsed.email.toLowerCase() : "";
+        if (!email || !this.hooks.refresh) throw new FlowError("validation_error", "An account email is required.");
+        this.json(response, 200, await this.hooks.refresh(email));
+      } catch (error) {
+        this.json(response, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
       return;
     }
     if (request.method !== "POST" || request.url !== "/session") {
@@ -192,23 +249,19 @@ export class CookieBridge {
     try {
       const body = await this.readBody(request);
       const parsed = JSON.parse(body) as Record<string, unknown>;
+      const browser = validateBrowser(parsed.browser);
+      const account = validateAccount(parsed.account);
       const session: TransferredBrowserSession = {
         cookies: validateCookies(parsed.cookies),
-        ...(typeof parsed.browser === "string" ? { browser: parsed.browser.slice(0, 100) } : {}),
-        ...(typeof parsed.profile === "string" ? { profile: parsed.profile.slice(0, 100) } : {}),
+        ...(browser ? { browser } : {}),
+        ...(account ? { account } : {}),
+        ...(typeof parsed.extensionId === "string" && /^[a-p]{32}$/.test(parsed.extensionId) ? { extensionId: parsed.extensionId } : {}),
         receivedAt: new Date().toISOString(),
       };
-      const waiter = this.waiters.shift();
-      this.armedUntil = 0;
-      this.armedAt = 0;
-      if (waiter) {
-        this.connectionId = undefined;
-        clearTimeout(waiter.timer);
-        waiter.resolve(session);
-      } else {
-        this.queued = session;
-      }
-      this.json(response, 200, { ok: true, cookieCount: session.cookies.length, waitingRequestClaimed: Boolean(waiter) });
+      // One waiting session per browser account: a repeated click replaces it.
+      const key = (item: TransferredBrowserSession): string => `${item.browser?.name ?? ""}|${item.account?.email ?? ""}`;
+      this.queued = [...this.fresh().filter((item) => key(item) !== key(session)), session];
+      this.json(response, 200, { ok: true, cookieCount: session.cookies.length, queued: this.queued.length });
     } catch (error) {
       this.json(response, 400, { error: error instanceof Error ? error.message : String(error) });
     }

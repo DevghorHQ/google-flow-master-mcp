@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { FlowError } from "./errors.js";
 import { validateAccountId } from "./paths.js";
-import type { AccountConnectionStatus, AccountOptions, AccountRecord, AccountsFile, FlowJob, GenerationRequest, JobStatus } from "./types.js";
+import type { AccountConnectionStatus, AccountInfo, AccountOptions, AccountRecord, AccountsFile, FlowJob, FlowPreferences, GenerationRequest, JobStatus } from "./types.js";
+
+export const CONNECTION_RECORD_FILE = "flow-connections.json";
 
 function platformDataDir(): string {
   if (process.env.FLOW_MCP_DATA_DIR) return path.resolve(process.env.FLOW_MCP_DATA_DIR);
@@ -38,6 +40,7 @@ export class FlowStore {
   readonly jobsDir: string;
   readonly diagnosticsDir: string;
   private readonly accountsFile: string;
+  private readonly preferencesFile: string;
   private accountsTail: Promise<void> = Promise.resolve();
 
   constructor(dataDir = platformDataDir()) {
@@ -46,6 +49,91 @@ export class FlowStore {
     this.jobsDir = path.join(this.dataDir, "jobs");
     this.diagnosticsDir = path.join(this.dataDir, "diagnostics");
     this.accountsFile = path.join(this.dataDir, "accounts.json");
+    this.preferencesFile = path.join(this.dataDir, "preferences.json");
+  }
+
+  async getPreferences(): Promise<FlowPreferences> {
+    return readJson<FlowPreferences>(this.preferencesFile, { version: 1 });
+  }
+
+  async savePreferences(patch: Partial<FlowPreferences>): Promise<FlowPreferences> {
+    const current = await this.getPreferences();
+    const next: FlowPreferences = {
+      ...current,
+      ...patch,
+      ...(patch.imageDefaults ? { imageDefaults: { ...current.imageDefaults, ...patch.imageDefaults } } : {}),
+      ...(patch.videoDefaults ? { videoDefaults: { ...current.videoDefaults, ...patch.videoDefaults } } : {}),
+      version: 1,
+      updatedAt: new Date().toISOString(),
+    };
+    await atomicWriteJson(this.preferencesFile, next);
+    await this.writeConnectionRecord();
+    return next;
+  }
+
+  /**
+   * Writes flow-connections.json into the folder the user chose: which emails,
+   * browsers, profiles and defaults are set up. It never holds cookies or
+   * passwords; the signed-in sessions stay in this server's private profiles.
+   */
+  async writeConnectionRecord(): Promise<string | undefined> {
+    const preferences = await this.getPreferences();
+    if (!preferences.recordDirectory) return undefined;
+    const accounts = await this.listAccounts();
+    const file = path.join(preferences.recordDirectory, CONNECTION_RECORD_FILE);
+    await atomicWriteJson(file, {
+      generatedBy: "Flow Master MCP",
+      updatedAt: new Date().toISOString(),
+      note: "Setup record only. No passwords or cookies are stored here; signed-in sessions stay in Flow Master's private data folder.",
+      accountSelection: preferences.accountSelection ?? "ask",
+      defaultAccountId: accounts.defaultAccountId,
+      accounts: accounts.accounts.map((account) => ({
+        accountId: account.id,
+        email: account.email,
+        name: account.displayName,
+        plan: account.plan,
+        credits: account.credits,
+        creditsResetText: account.creditsResetText,
+        creditsCheckedAt: account.creditsCheckedAt,
+        browser: account.browserName,
+        browserProfile: account.browserProfile,
+        connectionStatus: account.connectionStatus,
+        lastValidatedAt: account.lastValidatedAt,
+      })),
+      imageDefaults: preferences.imageDefaults ?? {},
+      videoDefaults: preferences.videoDefaults ?? {},
+    });
+    return file;
+  }
+
+  async findAccountByEmail(email: string): Promise<AccountRecord | undefined> {
+    const wanted = email.toLowerCase();
+    return (await this.listAccounts()).accounts.find((account) => account.email === wanted);
+  }
+
+  async updateAccountDetails(accountId: string, patch: Partial<Pick<AccountRecord,
+    "email" | "displayName" | "plan" | "credits" | "creditsResetText" | "creditsCheckedAt" | "browserName" | "browserProfile" | "browserProfileCandidates" | "extensionId" | "browserExecutablePath">>): Promise<void> {
+    await this.withAccountsLock(async () => {
+      const file = await this.listAccounts();
+      const account = file.accounts.find((item) => item.id === accountId);
+      if (!account) return;
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === undefined) continue;
+        (account as unknown as Record<string, unknown>)[key] = value;
+      }
+      await atomicWriteJson(this.accountsFile, file);
+    });
+    await this.writeConnectionRecord().catch(() => undefined);
+  }
+
+  async recordAccountInfo(accountId: string, info: AccountInfo): Promise<void> {
+    await this.updateAccountDetails(accountId, {
+      ...(info.email ? { email: info.email.toLowerCase() } : {}),
+      ...(info.displayName ? { displayName: info.displayName } : {}),
+      ...(info.plan ? { plan: info.plan } : {}),
+      ...(info.credits !== undefined ? { credits: info.credits, creditsCheckedAt: new Date().toISOString() } : {}),
+      ...(info.creditsResetText ? { creditsResetText: info.creditsResetText } : {}),
+    });
   }
 
   async initialize(): Promise<void> {
@@ -65,6 +153,11 @@ export class FlowStore {
     const connected = file.accounts
       .filter((account) => account.connectionStatus === "connected")
       .sort((left, right) => this.accountRecency(right).localeCompare(this.accountRecency(left)));
+    const preferences = await this.getPreferences();
+    if (preferences.accountSelection === "most_credits") {
+      const richest = [...connected].sort((left, right) => (right.credits ?? -1) - (left.credits ?? -1))[0];
+      if (richest && richest.credits !== undefined) file.defaultAccountId = richest.id;
+    }
     if (!file.defaultAccountId || !connected.some((account) => account.id === file.defaultAccountId)) {
       if (connected[0]) file.defaultAccountId = connected[0].id;
       else delete file.defaultAccountId;
@@ -244,6 +337,7 @@ export class FlowStore {
       ...(request.model ? { model: request.model } : {}),
       ...(request.aspectRatio ? { aspectRatio: request.aspectRatio } : {}),
       ...(request.durationSeconds ? { durationSeconds: request.durationSeconds } : {}),
+      ...(request.thinkingLevel ? { thinkingLevel: request.thinkingLevel } : {}),
       ...(request.fileName ? { fileName: request.fileName } : {}),
     };
     await this.saveJob(job);
@@ -310,6 +404,7 @@ export class FlowStore {
       }
       await atomicWriteJson(this.accountsFile, file);
     });
+    await this.writeConnectionRecord().catch(() => undefined);
   }
 
   private accountRecency(account: AccountRecord): string {

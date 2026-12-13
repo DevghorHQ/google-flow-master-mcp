@@ -112,6 +112,7 @@ export function requestFingerprint(request: GenerationRequest): string {
     m: request.model ?? "ui-default",
     r: request.aspectRatio ?? "ui-default",
     d: request.durationSeconds ?? null,
+    k: request.thinkingLevel ?? null,
     o: request.outputs,
     f: [...request.referenceFiles].sort(),
   });
