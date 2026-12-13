@@ -76,7 +76,7 @@ async function withDefaults(mediaType: "image" | "video", input: { model?: strin
 
 const server = new McpServer({
   name: "flow-master",
-  version: "1.2.0",
+  version: "1.2.1",
   description: "Automates Google Flow through user-owned, persistent Chromium sessions and saves generated media locally.",
 }, {
   instructions: FLOW_AGENT_INSTRUCTIONS,
@@ -525,7 +525,7 @@ server.registerTool(
     inputSchema: {
       accountId: connectedAccountId,
       prompt: z.string().min(3).max(20_000).describe("Video prompt in any language, describing subject, action, setting, camera, lighting, style, and audio as desired."),
-      flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, the current project is reused or a new project is created."),
+      flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, today's project is used: one Flow project per account per day, created by the first job of the day."),
       model: z.string().optional().describe("Normalized video model ID returned by flow_inspect_account, e.g. omni-1-2-flash or veo-3-1-fast. Omit to use the user's saved video default (flow_save_setup), else Flow's current model; ui-default keeps Flow's current model."),
       aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).optional().describe("Exact video aspect ratio returned by flow_inspect_account. Omit to use the saved video default."),
       durationSeconds: z.number().int().min(1).max(120).optional().describe("Clip length; only a value flow_inspect_account reports in visibleDurations. Omit to use the saved default, else Flow's current length."),
@@ -571,7 +571,7 @@ server.registerTool(
     inputSchema: {
       accountId: connectedAccountId,
       prompt: z.string().min(3).max(20_000).describe("Detailed image prompt or edit instruction in any language."),
-      flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, the current project is reused or a new project is created."),
+      flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, today's project is used: one Flow project per account per day, created by the first job of the day."),
       model: z.string().optional().describe("Normalized image model ID returned by flow_inspect_account, e.g. nano-banana-3. Omit to use the user's saved image default (flow_save_setup), else Flow's current model; ui-default keeps Flow's current model."),
       aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).optional().describe("Exact image aspect ratio returned by flow_inspect_account. Omit to use the saved image default."),
       outputs: z.number().int().min(1).max(4).optional().describe("Number of images. Omit to use the saved default (else 1)."),
@@ -621,7 +621,16 @@ server.registerTool(
   },
   async ({ jobId, waitSeconds }) => {
     try {
-      return ok(waitSeconds === 0 ? await store.getJob(jobId) : await flow.refreshJob(jobId, waitSeconds));
+      const job = waitSeconds === 0 ? await store.getJob(jobId) : await flow.refreshJob(jobId, waitSeconds);
+      if (job.status === "failed" && job.notCharged) {
+        const preparation = await gate.preparationForJob(jobId);
+        if (preparation?.confirmedAt) await gate.refund(preparation);
+        return ok({
+          ...job,
+          agentInstruction: "Flow refused this generation and did not charge for it; it no longer counts against today's limit. Tell the user Flow's message. Do not resubmit on your own: ask the user first, and if Flow mentioned unusual activity, suggest waiting a few minutes.",
+        });
+      }
+      return ok(job);
     } catch (error) {
       return failed(error);
     }
@@ -684,6 +693,10 @@ server.registerTool(
         await gate.attachJob(preparation, job.id);
         return ok({ job, estimatedCredits: preparation.estimatedCredits, usage: await gate.usage(preparation.accountId) });
       } catch (error) {
+        if (error instanceof FlowError && error.code === "generation_failed" && /not been charged|were not charged/i.test(error.message)) {
+          await gate.refund(preparation);
+          throw new FlowError(error.code, `${error.message} It does not count against today's limit.`, error.suggestions);
+        }
         if (error instanceof FlowError && PRE_SUBMIT_ERROR_CODES.has(error.code) && await neverSubmitted(preparation)) {
           await gate.refund(preparation);
           throw new FlowError(error.code, `${error.message} Nothing reached Flow, so this run was not counted; the same preparationId can be confirmed again once fixed.`, error.suggestions);

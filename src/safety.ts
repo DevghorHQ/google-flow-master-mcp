@@ -392,6 +392,23 @@ export class SafetyGate {
     return preparation;
   }
 
+  /** The preparation whose confirmation started this job, if any. */
+  async preparationForJob(jobId: string): Promise<Preparation | undefined> {
+    const text = await readFile(this.ledgerFile, "utf8").catch(() => "");
+    for (const line of text.split(/\r?\n/).reverse()) {
+      if (!line.includes(jobId)) continue;
+      try {
+        const entry = JSON.parse(line) as { note?: string; jobId?: string; preparationId?: string };
+        if (entry.note === "job" && entry.jobId === jobId && entry.preparationId) {
+          return await readJson<Preparation | null>(this.preparationFile(entry.preparationId), null) ?? undefined;
+        }
+      } catch {
+        // skip a damaged line
+      }
+    }
+    return undefined;
+  }
+
   async attachJob(preparation: Preparation, jobId: string): Promise<void> {
     preparation.jobId = jobId;
     await atomicWriteJson(this.preparationFile(preparation.id), preparation);

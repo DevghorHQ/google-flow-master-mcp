@@ -25,6 +25,8 @@ export interface AccountRecord {
   browserMode?: "managed" | "extension" | "attach_cdp";
   cdpUrl?: string;
   browserExecutablePath?: string;
+  /** The Flow project that holds all of this account's work for one local day. */
+  dailyProject?: { day: string; url: string };
   headlessAfterLogin?: boolean;
   connectionStatus?: AccountConnectionStatus;
   lastValidatedAt?: string;
@@ -154,6 +156,10 @@ export interface FlowJob {
   creditConfirmationMode?: "auto_approve";
   baselineMediaCount?: number;
   baselineMediaKeys?: string[];
+  /** Number of Flow "Failed" tiles in the project just before Generate was clicked. */
+  baselineErrorCount?: number;
+  /** Flow said this failed generation was not charged. */
+  notCharged?: boolean;
   generatedAssets?: MediaAssetIdentity[];
   createdAt: string;
   updatedAt: string;

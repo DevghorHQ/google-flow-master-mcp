@@ -17,6 +17,7 @@ import {
 } from "./media-selection.js";
 import { canonicalFlowProjectUrl, FLOW_PROJECT_LINK_SELECTOR, isFlowProjectUrl, isFlowUrl } from "./navigation.js";
 import { safeFileStem } from "./paths.js";
+import { localDay } from "./safety.js";
 import { FlowStore } from "./store.js";
 import {
   chooseUpscaleOption,
@@ -39,6 +40,7 @@ import {
 } from "./types.js";
 
 const LOGIN_TEXT = /sign in|choose an account|use your google account/i;
+const NOT_CHARGED_TEXT = /not been charged|were not charged|no se te ha cobrado/i;
 const FAILURE_TEXT = /generation failed|couldn't generate|unable to generate|not enough (?:ai )?credits|blocked by policy|try again|no se (?:ha podido|pudo) generar|error al generar|puntos insuficientes|int[eé]ntalo de nuevo/i;
 
 interface AgentSettingsCapabilities {
@@ -484,7 +486,8 @@ export class FlowAdapter {
       try {
         page = await this.readyPage(account.id, true);
         await this.store.updateJob(job, "configuring", { flowProjectUrl: page.url() });
-        await this.openProject(page, request.flowProject);
+        if (request.flowProject) await this.openProject(page, request.flowProject);
+        else await this.openDailyProject(page, account.id);
         await this.ensureAgentAutoApprove(page);
         await this.store.updateJob(job, "configuring", { creditConfirmationMode: "auto_approve" });
         await this.configureGeneration(page, request);
@@ -500,9 +503,11 @@ export class FlowAdapter {
         const baselineSnapshots = await this.stableMediaBaseline(page, request.mediaType);
         const baseline = baselineSnapshots.length;
         const baselineMediaKeys = flattenMediaKeys(baselineSnapshots);
+        const baselineErrorCount = (await this.errorTiles(page)).length;
         await this.store.updateJob(job, "submitted", {
           baselineMediaCount: baseline,
           baselineMediaKeys,
+          baselineErrorCount,
           flowProjectUrl: page.url(),
         });
         await this.clickGenerate(page, request.mediaType, baseline);
@@ -514,6 +519,7 @@ export class FlowAdapter {
           baselineMediaKeys,
           request.outputs,
           Math.min(request.timeoutSeconds, 20),
+          baselineErrorCount,
         );
         if (!generated) return job;
         await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(generated) });
@@ -524,6 +530,7 @@ export class FlowAdapter {
         const status = error instanceof FlowError && ["login_required", "flow_access_unavailable"].includes(error.code) ? "needs_attention" : "failed";
         await this.store.updateJob(job, status, {
           error: message,
+          ...(NOT_CHARGED_TEXT.test(message) ? { notCharged: true } : {}),
           ...(screenshot ? { diagnosticScreenshot: screenshot } : {}),
         });
         throw error;
@@ -552,7 +559,16 @@ export class FlowAdapter {
       if (!job.baselineMediaKeys) {
         throw new FlowError("job_asset_identity_missing", "This job predates exact asset tracking and cannot be refreshed safely. Generate it again with the current MCP version.");
       }
-      const generated = await this.waitForNewMedia(page, job.mediaType, job.baselineMediaKeys, job.outputs, timeoutSeconds);
+      let generated: MediaSnapshot[] | null;
+      try {
+        generated = await this.waitForNewMedia(page, job.mediaType, job.baselineMediaKeys, job.outputs, timeoutSeconds, job.baselineErrorCount);
+      } catch (error) {
+        if (!(error instanceof FlowError && error.code === "generation_failed")) throw error;
+        return await this.store.updateJob(job, "failed", {
+          error: error.message,
+          ...(NOT_CHARGED_TEXT.test(error.message) ? { notCharged: true } : {}),
+        });
+      }
       if (generated && job.status === "processing") {
         await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(generated) });
         return await this.finalizeReadyJob(page, job, timeoutSeconds);
@@ -1439,6 +1455,49 @@ export class FlowAdapter {
     }));
   }
 
+  /** Text of each Flow "Failed" tile in the open project, newest first as Flow lists them. */
+  private async errorTiles(page: Page): Promise<string[]> {
+    return page.locator("flow-error-tile").evaluateAll((tiles) => tiles.map((tile) => {
+      const title = tile.querySelector(".error-title")?.textContent?.trim() ?? "Failed";
+      const detail = tile.querySelector(".error-subtitle")?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+      return `${title}. ${detail}`.trim();
+    })).catch(() => []);
+  }
+
+  /**
+   * Opens the account's project for today, creating it on the day's first job,
+   * so one day's work stays in one Flow project.
+   */
+  private async openDailyProject(page: Page, accountId: string): Promise<void> {
+    const day = localDay();
+    const account = await this.store.requireAccount(accountId);
+    const saved = account?.dailyProject;
+    if (saved?.day === day && isFlowProjectUrl(saved.url)) {
+      if (canonicalFlowProjectUrl(page.url()) !== saved.url) {
+        await page.goto(saved.url, { waitUntil: "domcontentloaded" });
+      }
+      if (await this.waitForPrompt(page)) return;
+    }
+    if (isFlowProjectUrl(page.url())) {
+      await page.goto(FLOW_URL, { waitUntil: "domcontentloaded" });
+    }
+    await page.locator("button").filter({ has: page.locator("i", { hasText: /^add_2$/ }) }).last()
+      .waitFor({ state: "visible", timeout: 8_000 }).catch(() => undefined);
+    const create = await firstVisible([
+      page.getByRole("button", { name: /new project|create project|start.*project/i }),
+      page.locator("button").filter({ has: page.locator("i", { hasText: /^add_2$/ }) }).last(),
+      page.getByText(/\+\s*new project|new project/i),
+    ]);
+    if (!create) throw new FlowError("ui_changed", "Could not find Flow's New project control.");
+    await create.click();
+    if (!(await this.waitForPrompt(page))) {
+      throw new FlowError("ui_changed", "A new Flow project opened, but the prompt editor could not be located.");
+    }
+    await page.waitForURL(/\/project\//, { timeout: 10_000 }).catch(() => undefined);
+    const url = canonicalFlowProjectUrl(page.url());
+    if (isFlowProjectUrl(url)) await this.store.updateAccountDetails(accountId, { dailyProject: { day, url } });
+  }
+
   private async stableMediaBaseline(page: Page, type: MediaType): Promise<MediaSnapshot[]> {
     const deadline = Date.now() + 3_000;
     let previous = "";
@@ -1460,9 +1519,24 @@ export class FlowAdapter {
     baselineKeys: string[],
     expectedCount: number,
     timeoutSeconds: number,
+    baselineErrorCount?: number,
   ): Promise<MediaSnapshot[] | null> {
     const deadline = Date.now() + timeoutSeconds * 1_000;
     while (Date.now() < deadline) {
+      if (baselineErrorCount !== undefined) {
+        const errors = await this.errorTiles(page);
+        if (errors.length > baselineErrorCount) {
+          const reason = errors[0] || "Flow showed a Failed tile.";
+          throw new FlowError(
+            "generation_failed",
+            `Flow could not make this ${type}: ${reason}`,
+            [
+              "Tell the user Flow's own message. Do not resubmit on your own.",
+              "If Flow says it noticed unusual activity, wait a few minutes before asking the user whether to try again.",
+            ],
+          );
+        }
+      }
       const body = (await page.locator("body").innerText().catch(() => "")).slice(-10_000);
       if (FAILURE_TEXT.test(body)) {
         throw new FlowError("generation_failed", "Flow reported that the generation failed or requires attention.");

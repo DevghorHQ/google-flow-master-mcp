@@ -2,6 +2,17 @@
 
 All notable changes to DevGhor Flow Master are documented here. Versions 0.x are the upstream history of miyakejima/google-flow-mcp, on which this project is based.
 
+## [1.2.1] - 2026-12-13
+
+### Fixed
+
+- A generation that Flow refused (its "Failed" tile, e.g. "We noticed some unusual activity … You have not been charged") stayed at `processing` forever. The tile is now caught while waiting, the job is marked `failed` with Flow's message, and a not-charged failure no longer counts against today's limit
+- With no `flowProject`, the code opened the last project in Flow's list, which is the oldest one
+
+### Changed
+
+- One Flow project per account per day: the day's first job creates it and every later job that day goes into the same project
+
 ## [1.2.0] - 2026-12-13
 
 Any browser, several Google accounts, and a guided setup.
