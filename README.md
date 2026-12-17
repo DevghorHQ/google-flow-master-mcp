@@ -81,6 +81,7 @@ With several accounts the agent either asks which one to use for each task or ta
 | `flow_inspect_account` | no | Live models, ratios, outputs, thinking levels, lengths, credit cost and upscales, per image and video mode |
 | `flow_prepare_video` / `flow_prepare_image` / `flow_prepare_upscale` | **no** | Validate against limits and return a summary |
 | `flow_confirm` | **yes** | Run one prepared request, exactly once |
+| `flow_download_project_images` | no | Save the images already in a Flow project (link, ID or title) at original size |
 | `flow_job_status` / `flow_download_job` | no | Poll a job and download its exact assets |
 | `flow_list_jobs` | no | Find earlier results |
 | `flow_usage` / `flow_get_policy` | no | Today's usage, remaining limits, policy path |

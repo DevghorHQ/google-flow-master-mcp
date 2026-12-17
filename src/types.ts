@@ -183,6 +183,24 @@ export interface GenerationRequest {
   timeoutSeconds: number;
 }
 
+export interface ProjectImagesRequest {
+  accountId?: string;
+  /** Project link, project ID or exact project title. */
+  project: string;
+  outputDirectory: string;
+  /** Also save earlier versions kept under one tile, with their source images. */
+  includeVersions: boolean;
+  limit: number;
+}
+
+export interface ProjectImagesResult {
+  projectUrl: string;
+  found: number;
+  /** False when the limit cut the list or the gallery end was not reached. */
+  complete: boolean;
+  images: Array<{ file: string; title: string; mediaId: string; width?: number; height?: number }>;
+}
+
 export interface UiCapabilities {
   url: string;
   signedIn: boolean;

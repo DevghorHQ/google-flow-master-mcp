@@ -83,7 +83,7 @@ export interface LedgerEntry {
 }
 
 /** Error codes that can only happen before Flow's Generate control is clicked. */
-export const PRE_SUBMIT_ERROR_CODES = new Set(["login_required", "flow_access_unavailable", "browser_error", "unsupported_option", "validation_error", "account_not_found"]);
+export const PRE_SUBMIT_ERROR_CODES = new Set(["login_required", "flow_access_unavailable", "browser_error", "unsupported_option", "validation_error", "account_not_found", "project_not_found"]);
 
 export interface UsageSummary {
   accountId: string;

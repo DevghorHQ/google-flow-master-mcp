@@ -1,5 +1,6 @@
 export type FlowErrorCode =
   | "validation_error"
+  | "project_not_found"
   | "account_not_found"
   | "login_required"
   | "flow_access_unavailable"

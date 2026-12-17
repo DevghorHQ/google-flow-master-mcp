@@ -76,7 +76,7 @@ async function withDefaults(mediaType: "image" | "video", input: { model?: strin
 
 const server = new McpServer({
   name: "flow-master",
-  version: "1.2.1",
+  version: "1.3.0",
   description: "Automates Google Flow through user-owned, persistent Chromium sessions and saves generated media locally.",
 }, {
   instructions: FLOW_AGENT_INSTRUCTIONS,
@@ -177,6 +177,7 @@ server.registerTool(
           "Use prompts in any language",
           "Select live aspect ratios, output counts, and durations when Flow exposes them",
           "Attach local image/video references, ingredients, or frames",
+          "Save the images already in a Flow project (by link, ID or title) with the connected session",
           "Use Flow's available video upscale options such as 1080p or highest_available",
           "Persist Flow's Never-ask generation setting inside each isolated managed Chromium profile",
           "Track each job's exact generated assets so gallery reordering cannot substitute an older file",
@@ -518,6 +519,35 @@ server.registerTool(
 );
 
 server.registerTool(
+  "flow_download_project_images",
+  {
+    title: "Download Images from a Google Flow Project (no credits)",
+    description: `Saves the images already in one Flow project (uploads, characters, generated images) at original size into a local folder, e.g. to look at them or pass them as referenceFiles. Uses the connected session: no new login, no credits, and nothing in the project changes. ${FLOW_TOOL_GUARD}`,
+    inputSchema: {
+      project: z.string().min(1).max(300).describe("The Flow project link the user gave, its project ID, or its exact title."),
+      outputDirectory: z.string().describe("Absolute directory for the images."),
+      includeVersions: z.boolean().default(true).describe("Also save the earlier versions and source images behind a tile that shows several versions."),
+      limit: z.number().int().min(1).max(200).default(60).describe("Most images to save."),
+      accountId: connectedAccountId,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ project, outputDirectory, includeVersions, limit, accountId: id }) => {
+    try {
+      return ok(await flow.downloadProjectImages({
+        project,
+        outputDirectory: requireAbsoluteDirectory(outputDirectory),
+        includeVersions,
+        limit,
+        ...(id ? { accountId: id } : {}),
+      }));
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
   "flow_prepare_video",
   {
     title: "Prepare a Google Flow Video (no credits)",
@@ -525,7 +555,7 @@ server.registerTool(
     inputSchema: {
       accountId: connectedAccountId,
       prompt: z.string().min(3).max(20_000).describe("Video prompt in any language, describing subject, action, setting, camera, lighting, style, and audio as desired."),
-      flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, today's project is used: one Flow project per account per day, created by the first job of the day."),
+      flowProject: z.string().max(200).optional().describe("Existing Flow project to open: its link, project ID or exact title. Fails if it is not found. If omitted, today's project is used: one Flow project per account per day, created by the first job of the day."),
       model: z.string().optional().describe("Normalized video model ID returned by flow_inspect_account, e.g. omni-1-2-flash or veo-3-1-fast. Omit to use the user's saved video default (flow_save_setup), else Flow's current model; ui-default keeps Flow's current model."),
       aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).optional().describe("Exact video aspect ratio returned by flow_inspect_account. Omit to use the saved video default."),
       durationSeconds: z.number().int().min(1).max(120).optional().describe("Clip length; only a value flow_inspect_account reports in visibleDurations. Omit to use the saved default, else Flow's current length."),
@@ -571,7 +601,7 @@ server.registerTool(
     inputSchema: {
       accountId: connectedAccountId,
       prompt: z.string().min(3).max(20_000).describe("Detailed image prompt or edit instruction in any language."),
-      flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, today's project is used: one Flow project per account per day, created by the first job of the day."),
+      flowProject: z.string().max(200).optional().describe("Existing Flow project to open: its link, project ID or exact title. Fails if it is not found. If omitted, today's project is used: one Flow project per account per day, created by the first job of the day."),
       model: z.string().optional().describe("Normalized image model ID returned by flow_inspect_account, e.g. nano-banana-3. Omit to use the user's saved image default (flow_save_setup), else Flow's current model; ui-default keeps Flow's current model."),
       aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).optional().describe("Exact image aspect ratio returned by flow_inspect_account. Omit to use the saved image default."),
       outputs: z.number().int().min(1).max(4).optional().describe("Number of images. Omit to use the saved default (else 1)."),

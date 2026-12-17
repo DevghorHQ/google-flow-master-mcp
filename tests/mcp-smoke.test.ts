@@ -36,6 +36,7 @@ test("MCP server exposes the intended Flow tools", async (context) => {
       "flow_complete_account_connection",
       "flow_confirm",
       "flow_download_job",
+      "flow_download_project_images",
       "flow_get_policy",
       "flow_help",
       "flow_inspect_account",

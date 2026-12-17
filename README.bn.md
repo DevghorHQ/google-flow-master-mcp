@@ -66,6 +66,7 @@ GitHub-এর তিনটা সবচেয়ে জনপ্রিয় Goo
 | `flow_inspect_account` | না | ছবি আর ভিডিও মোডে কোন মডেল, মাপ, আউটপুট, থিংকিং লেভেল, দৈর্ঘ্য, ক্রেডিট খরচ ও আপস্কেল আছে |
 | `flow_prepare_video` / `flow_prepare_image` / `flow_prepare_upscale` | **না** | রিকোয়েস্ট যাচাই করে সারাংশ দেয় |
 | `flow_confirm` | **হ্যাঁ** | প্রস্তুত করা কাজ একবার চালায় |
+| `flow_download_project_images` | না | চালু Flow প্রজেক্টের (লিংক, আইডি বা নাম) ছবিগুলো আসল মাপে নামানো |
 | `flow_job_status` / `flow_download_job` | না | জবের অবস্থা দেখা আর ডাউনলোড |
 | `flow_list_jobs` | না | আগের জবগুলো খোঁজা |
 | `flow_usage` / `flow_get_policy` | না | আজকের খরচ, বাকি লিমিট আর policy.json-এর পাথ |

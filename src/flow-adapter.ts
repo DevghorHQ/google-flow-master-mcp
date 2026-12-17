@@ -1,4 +1,5 @@
-import { access, mkdir, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { APIResponse, Download, Locator, Page } from "playwright";
 import { preferredPersistentApprovalIndex } from "./approval.js";
@@ -15,7 +16,7 @@ import {
   selectNewMedia,
   type MediaSnapshot,
 } from "./media-selection.js";
-import { canonicalFlowProjectUrl, FLOW_PROJECT_LINK_SELECTOR, isFlowProjectUrl, isFlowUrl } from "./navigation.js";
+import { canonicalFlowProjectUrl, FLOW_PROJECT_LINK_SELECTOR, flowProjectUrlFrom, isFlowProjectUrl, isFlowUrl } from "./navigation.js";
 import { safeFileStem } from "./paths.js";
 import { localDay } from "./safety.js";
 import { FlowStore } from "./store.js";
@@ -31,6 +32,8 @@ import {
   type AccountInfo,
   type ConnectionResult,
   type FlowJob,
+  type ProjectImagesRequest,
+  type ProjectImagesResult,
   type PromptBoxModeOptions,
   type TransferredBrowserSession,
   type GenerationRequest,
@@ -113,6 +116,31 @@ async function visibleCount(locator: Locator): Promise<number> {
     if (await locator.nth(index).isVisible().catch(() => false)) visible += 1;
   }
   return visible;
+}
+
+const REFERENCE_MIME_TYPES: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+};
+
+/** A reference file as Flow will list it: named after its content. */
+export async function referenceUpload(file: string): Promise<{ name: string; mimeType: string; buffer: Buffer }> {
+  const extension = path.extname(file).toLowerCase();
+  const mimeType = REFERENCE_MIME_TYPES[extension];
+  if (!mimeType) throw new FlowError("validation_error", `Flow cannot use ${file} as a reference. Use JPG, PNG, WebP, GIF, MP4, MOV or WebM.`);
+  const buffer = await readFile(file);
+  return { name: `ref-${createHash("sha256").update(buffer).digest("hex").slice(0, 12)}${extension}`, mimeType, buffer };
+}
+
+/** Flow serves thumbnails as "...=s512-rw"; "=s0" is the same file at its original size. */
+export function originalSizeUrl(sourceUrl: string): string {
+  return sourceUrl.replace(/=[a-z]\d+(?:-[a-z0-9]+)*$/i, "=s0");
 }
 
 export class FlowAdapter {
@@ -486,8 +514,10 @@ export class FlowAdapter {
       try {
         page = await this.readyPage(account.id, true);
         await this.store.updateJob(job, "configuring", { flowProjectUrl: page.url() });
-        if (request.flowProject) await this.openProject(page, request.flowProject);
+        if (request.flowProject) await this.openNamedProject(page, request.flowProject);
         else await this.openDailyProject(page, account.id);
+        await this.uploadReferences(page, request.referenceFiles);
+        await this.clearIngredients(page);
         await this.ensureAgentAutoApprove(page);
         await this.store.updateJob(job, "configuring", { creditConfirmationMode: "auto_approve" });
         await this.configureGeneration(page, request);
@@ -599,6 +629,119 @@ export class FlowAdapter {
     });
   }
 
+  /**
+   * Saves the images already in a Flow project at original size. Read-only in
+   * Flow: it opens the project (and the history of tiles that hold several
+   * versions) and fetches the files.
+   */
+  async downloadProjectImages(request: ProjectImagesRequest): Promise<ProjectImagesResult> {
+    const account = await this.store.requireConnectedAccount(request.accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      await this.openNamedProject(page, request.project);
+      const projectUrl = page.url();
+      await this.dismissOverlays(page);
+      await page.locator("flow-image-tile img").first().waitFor({ state: "visible", timeout: 15_000 }).catch(() => undefined);
+
+      const found = new Map<string, { title: string; sourceUrl: string }>();
+      const stacks = new Set<string>();
+      let complete = false;
+      for (let step = 0; step < 100; step += 1) {
+        const tiles = await page.locator("flow-grid-tile-container").evaluateAll((elements) => elements.flatMap((element) => {
+          const image = element.querySelector<HTMLImageElement>("flow-image-tile img[data-media-id]");
+          if (!image?.src) return [];
+          const label = [element, ...element.querySelectorAll("button[aria-label]")]
+            .map((item) => item.getAttribute("aria-label") ?? "")
+            .find((text) => /,\s*\d+ versions?$/i.test(text));
+          return [{
+            id: image.dataset.mediaId!,
+            sourceUrl: image.src,
+            title: element.getAttribute("aria-label") || "image",
+            stacked: Boolean(label),
+          }];
+        }));
+        for (const tile of tiles) {
+          if (!found.has(tile.id)) found.set(tile.id, { title: tile.title, sourceUrl: tile.sourceUrl });
+          if (tile.stacked) stacks.add(tile.id);
+        }
+        // The gallery only renders tiles near the viewport.
+        const atEnd = await page.evaluate(() => {
+          const container = document.querySelector<HTMLElement>(".page-container") ?? document.documentElement;
+          const before = container.scrollTop;
+          container.scrollTop = before + container.clientHeight * 0.8;
+          return container.scrollTop === before;
+        });
+        await page.waitForTimeout(700);
+        if (atEnd) {
+          complete = true;
+          break;
+        }
+      }
+
+      if (request.includeVersions) {
+        for (const id of stacks) {
+          const { title } = found.get(id)!;
+          await page.goto(projectUrl, { waitUntil: "domcontentloaded" });
+          const image = page.locator(`flow-grid-tile-container img[data-media-id="${id}"]`).first();
+          await page.locator("flow-image-tile img").first().waitFor({ state: "visible", timeout: 15_000 }).catch(() => undefined);
+          await page.waitForTimeout(1_500);
+          for (let step = 0; step < 100 && !(await image.count()); step += 1) {
+            // Back to the top at the end: the tile may have rendered late.
+            await page.evaluate(() => {
+              const container = document.querySelector<HTMLElement>(".page-container") ?? document.documentElement;
+              const before = container.scrollTop;
+              container.scrollTop = before + container.clientHeight * 0.8;
+              if (container.scrollTop === before) container.scrollTop = 0;
+            });
+            await page.waitForTimeout(700);
+          }
+          if (!(await image.count())) {
+            throw new FlowError("ui_changed", `The tile '${title}' could not be found again to read its versions. Retry, or set includeVersions to false.`);
+          }
+          await image.scrollIntoViewIfNeeded();
+          await image.click({ position: { x: 20, y: 20 } });
+          await page.waitForURL(/\/edit\//, { timeout: 15_000 });
+          await page.locator("flow-image-tile img[data-media-id]").first().waitFor({ state: "attached", timeout: 15_000 });
+          await page.waitForTimeout(1_500);
+          const versions = await page.locator("flow-image-tile img[data-media-id]").evaluateAll((elements) => elements.map((element) => ({
+            id: (element as HTMLImageElement).dataset.mediaId!,
+            sourceUrl: (element as HTMLImageElement).src,
+          })));
+          for (const version of versions) {
+            if (version.sourceUrl && !found.has(version.id)) found.set(version.id, { title, sourceUrl: version.sourceUrl });
+          }
+        }
+        if (stacks.size) await page.goto(projectUrl, { waitUntil: "domcontentloaded" });
+      }
+
+      await mkdir(request.outputDirectory, { recursive: true });
+      const entries = [...found].slice(0, request.limit);
+      const images: ProjectImagesResult["images"] = [];
+      for (const [index, [id, entry]] of entries.entries()) {
+        const response = await page.context().request.get(originalSizeUrl(entry.sourceUrl), { timeout: 120_000 });
+        try {
+          const contentType = response.headers()["content-type"]?.toLowerCase() ?? "";
+          if (!response.ok() || !contentType.startsWith("image/")) {
+            throw new FlowError("download_failed", `Flow returned HTTP ${response.status()} (${contentType || "unknown type"}) for '${entry.title}'.`);
+          }
+          const stem = safeFileStem(entry.title.replace(/…/g, "").replace(/\.(?:png|jpe?g|webp)$/i, "").trim());
+          const file = path.join(request.outputDirectory, `${String(index + 1).padStart(2, "0")}-${stem}-${id.slice(0, 8)}${mediaExtension(contentType, "image")}`);
+          await writeFile(file, await response.body());
+          const probe = await probeMedia(file);
+          images.push({
+            file,
+            title: entry.title,
+            mediaId: id,
+            ...(probe.width && probe.height ? { width: probe.width, height: probe.height } : {}),
+          });
+        } finally {
+          await response.dispose().catch(() => undefined);
+        }
+      }
+      return { projectUrl, found: found.size, complete: complete && found.size <= request.limit, images };
+    });
+  }
+
   private async finalizeReadyJob(page: Page, job: FlowJob, timeoutSeconds: number): Promise<FlowJob> {
     if (job.mediaType === "video" && job.upscale !== "none" && !job.chosenUpscale) {
       await this.store.updateJob(job, "upscaling");
@@ -704,7 +847,40 @@ export class FlowAdapter {
     ].join(", "));
   }
 
-  private async openProject(page: Page, projectName?: string): Promise<void> {
+  /**
+   * Opens exactly the project the caller named (link, ID or title) and fails
+   * otherwise, so work never lands in whichever project was open before.
+   */
+  private async openNamedProject(page: Page, reference: string): Promise<void> {
+    let target = flowProjectUrlFrom(reference);
+    if (!target) {
+      await page.goto(FLOW_URL, { waitUntil: "domcontentloaded" });
+      await page.locator("flow-project-card").first().waitFor({ state: "visible", timeout: 15_000 }).catch(() => undefined);
+      const wanted = reference.replace(/\s+/g, " ").trim().toLowerCase();
+      const projects = await page.locator("flow-project-card").evaluateAll((cards) => cards.map((card) => ({
+        title: card.querySelector(".project-title-text")?.textContent?.replace(/\s+/g, " ").trim() ?? "",
+        href: card.querySelector<HTMLAnchorElement>('a[href*="/project/"]')?.href ?? "",
+      })));
+      const matches = projects.filter((project) => project.href && project.title.toLowerCase() === wanted);
+      if (matches.length !== 1) {
+        throw new FlowError(
+          matches.length ? "validation_error" : "project_not_found",
+          matches.length
+            ? `${matches.length} Flow projects are named '${reference}'. Pass the project link instead.`
+            : `No Flow project named '${reference}' is listed on this account.`,
+          projects.map((project) => `${project.title}: ${project.href}`),
+        );
+      }
+      target = flowProjectUrlFrom(matches[0]!.href)!;
+    }
+    if (page.url() !== target) await page.goto(target, { waitUntil: "domcontentloaded" });
+    const opened = await this.waitForPrompt(page);
+    if (!opened || flowProjectUrlFrom(page.url()) !== target) {
+      throw new FlowError("project_not_found", `Flow did not open ${target} on this account.`);
+    }
+  }
+
+  private async openProject(page: Page): Promise<void> {
     const projectWorkspaceUrl = canonicalFlowProjectUrl(page.url());
     if (projectWorkspaceUrl !== page.url()) {
       await page.goto(projectWorkspaceUrl, { waitUntil: "domcontentloaded" });
@@ -717,18 +893,6 @@ export class FlowAdapter {
       page.locator("button").filter({ has: page.locator("i", { hasText: /^add_2$/ }) }).last()
         .waitFor({ state: "visible", timeout: 8_000 }),
     ]).catch(() => undefined);
-
-    if (projectName) {
-      const project = await firstVisible([
-        page.getByRole("link", { name: new RegExp(projectName, "i") }),
-        page.getByRole("button", { name: new RegExp(projectName, "i") }),
-        page.getByText(projectName, { exact: false }),
-      ]);
-      if (project) {
-        await project.click();
-        if (await this.waitForPrompt(page)) return;
-      }
-    }
 
     const recentProject = await firstVisible([
       page.locator(FLOW_PROJECT_LINK_SELECTOR).last(),
@@ -1235,23 +1399,133 @@ export class FlowAdapter {
     return true;
   }
 
+  private ingredientChips(page: Page): Locator {
+    return page.locator("flow-ingredient-chip");
+  }
+
+  /** Ingredients left in the prompt box by earlier work would steer this job too. */
+  private async clearIngredients(page: Page): Promise<void> {
+    if (!(await this.ingredientChips(page).count())) return;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await this.waitForPrompt(page);
+    await page.waitForTimeout(1_000);
+    if (await this.ingredientChips(page).count()) {
+      throw new FlowError("ui_changed", "Flow's prompt box still holds ingredients from earlier work. Nothing was generated.");
+    }
+  }
+
+  /** The "+" dialog of the prompt box, where project assets are uploaded and picked. */
+  private assetDialog(page: Page) {
+    const uploadButton = 'button[aria-label*="upload" i]';
+    // Not recognised by its asset list: that disappears when a search finds nothing.
+    const dialog = page.locator('[role="dialog"]').filter({ has: page.locator(uploadButton) }).last();
+    const search = async (text: string): Promise<void> => {
+      const input = dialog.locator("input").first();
+      if (await input.count()) await input.fill(text);
+    };
+    return {
+      upload: dialog.locator(uploadButton).first(),
+      search,
+      open: async (): Promise<void> => {
+        if (await dialog.isVisible().catch(() => false)) return;
+        const add = page.locator("button.add-menu-trigger").first();
+        if (!(await add.count())) {
+          throw new FlowError("ui_changed", "Reference files were supplied, but Flow's add-ingredients button could not be found.");
+        }
+        await add.click();
+        await dialog.waitFor({ state: "visible", timeout: 10_000 });
+        await page.waitForTimeout(1_000);
+      },
+      close: async (): Promise<void> => {
+        if (!(await dialog.isVisible().catch(() => false))) return;
+        await dialog.locator('button[aria-label="Close"]').first().click();
+        await dialog.waitFor({ state: "hidden", timeout: 10_000 });
+      },
+      // The list only renders rows near the top, so a file is looked up by search.
+      find: async (name: string, timeoutMs: number): Promise<Locator | null> => {
+        await search(name.replace(/\.[^.]+$/, ""));
+        const row = dialog.locator('[role="option"]').filter({ hasText: name }).first();
+        return row.waitFor({ state: "visible", timeout: timeoutMs }).then(() => row, () => null);
+      },
+    };
+  }
+
+  /**
+   * Uploads the reference files this project does not hold yet (each is named
+   * after its content, so later jobs reuse it). Ends with a reload: a fresh
+   * upload's tile changes its address, and must not look like a new result.
+   */
+  private async uploadReferences(page: Page, files: string[]): Promise<void> {
+    if (!files.length) return;
+    const uploads = await Promise.all(files.map(referenceUpload));
+    if (new Set(uploads.map((upload) => upload.name)).size !== uploads.length) {
+      throw new FlowError("validation_error", "The same reference file was given twice.");
+    }
+    const assets = this.assetDialog(page);
+    await assets.open();
+    const missing: typeof uploads = [];
+    for (const upload of uploads) if (!(await assets.find(upload.name, 2_000))) missing.push(upload);
+    if (missing.length) {
+      await assets.search("");
+      const [chooser] = await Promise.all([
+        page.waitForEvent("filechooser", { timeout: 10_000 }),
+        assets.upload.click(),
+      ]).catch((error: unknown) => {
+        throw new FlowError("ui_changed", `Flow's Upload media button did not open a file picker: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+      });
+      await chooser.setFiles(missing);
+      for (const upload of missing) {
+        const row = await assets.find(upload.name, 20_000);
+        const deadline = Date.now() + 90_000;
+        // While a file uploads its row shows a progress label.
+        while (row && /uploading/i.test(await row.innerText().catch(() => "")) && Date.now() < deadline) await page.waitForTimeout(500);
+        if (!row || /uploading/i.test(await row.innerText().catch(() => ""))) {
+          throw new FlowError("ui_changed", `Flow did not finish uploading the reference ${files[uploads.indexOf(upload)]}. Nothing was generated.`);
+        }
+      }
+    }
+    // Flow lists a fresh upload only some seconds later, and a page that loaded
+    // before that never shows it: reload until every reference is listed.
+    const deadline = Date.now() + 90_000;
+    for (;;) {
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await this.waitForPrompt(page);
+      await page.waitForTimeout(1_000);
+      await assets.open();
+      let unlisted: string | undefined;
+      for (const [index, upload] of uploads.entries()) {
+        if (!(await assets.find(upload.name, 4_000))) {
+          unlisted = files[index];
+          break;
+        }
+      }
+      await assets.close();
+      if (!unlisted) return;
+      if (Date.now() > deadline) {
+        throw new FlowError("ui_changed", `Flow did not list the uploaded reference ${unlisted}. Nothing was generated; try again in a minute.`);
+      }
+      await page.waitForTimeout(3_000);
+    }
+  }
+
+  /** Picks the uploaded references in the given order and checks that each became an ingredient. */
   private async attachReferences(page: Page, files: string[]): Promise<void> {
     if (!files.length) return;
-    for (const file of files) await access(file);
-    let input = page.locator('input[type="file"]');
-    if ((await input.count()) === 0) {
-      const add = await firstVisible([
-        page.getByRole("button", { name: /add.*(?:image|media|ingredient|reference|frame)|upload/i }),
-        page.getByText(/add.*(?:image|media|ingredient|reference|frame)|upload/i),
-      ]);
-      if (add) await add.click();
-      input = page.locator('input[type="file"]');
+    const names = (await Promise.all(files.map(referenceUpload))).map((upload) => upload.name);
+    const assets = this.assetDialog(page);
+    const chips = this.ingredientChips(page);
+    for (const [index, name] of names.entries()) {
+      await assets.open();
+      const row = await assets.find(name, 20_000);
+      if (!row) throw new FlowError("ui_changed", `Flow did not list the uploaded reference ${files[index]}. Nothing was generated.`);
+      await row.click();
+      const deadline = Date.now() + 15_000;
+      while ((await chips.count()) < index + 1 && Date.now() < deadline) await page.waitForTimeout(250);
+      if ((await chips.count()) !== index + 1) {
+        throw new FlowError("ui_changed", `Flow did not attach the reference ${files[index]}. Nothing was generated.`);
+      }
     }
-    if ((await input.count()) === 0) {
-      throw new FlowError("ui_changed", "Reference files were supplied, but Flow's file input could not be found.");
-    }
-    await input.last().setInputFiles(files);
-    await page.waitForTimeout(1_000);
+    await assets.close();
   }
 
   private async fillPrompt(page: Page, prompt: string): Promise<void> {

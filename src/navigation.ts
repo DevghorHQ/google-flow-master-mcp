@@ -21,6 +21,16 @@ export function isFlowProjectUrl(rawUrl: string): boolean {
   return /\/project\/[^/]+/i.test(pathname);
 }
 
+/** The project URL for a pasted project link or a bare project ID; undefined for a project name. */
+export function flowProjectUrlFrom(reference: string): string | undefined {
+  const value = reference.trim();
+  const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+  const id = isFlowProjectUrl(value)
+    ? new URL(value).pathname.match(new RegExp(`/project/(${uuid})(?:/|$)`, "i"))?.[1]
+    : value.match(new RegExp(`^${uuid}$`, "i"))?.[0];
+  return id ? `https://flow.google.com/project/${id.toLowerCase()}` : undefined;
+}
+
 export function canonicalFlowProjectUrl(rawUrl: string): string {
   try {
     const url = new URL(rawUrl);

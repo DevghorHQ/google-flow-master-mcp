@@ -2,6 +2,19 @@
 
 All notable changes to DevGhor Flow Master are documented here. Versions 0.x are the upstream history of miyakejima/google-flow-mcp, on which this project is based.
 
+## [1.3.0] - 2026-12-17
+
+### Added
+
+- `flow_download_project_images`: saves the images already in a Flow project (by link, project ID or exact title) at original size, with the earlier versions behind a tile. No new login, no credits
+- `flowProject` also accepts a project link or ID
+
+### Fixed
+
+- Reference files failed with "Flow's file input could not be found": Flow now uploads through the prompt box's "+" dialog. Each file is uploaded once per project, then picked in order, and the job stops before Generate unless every reference is attached
+- `flowProject` was ignored when another project was already open. The named project is now always opened, and the job stops if it is not found
+- Ingredients left in the prompt box by earlier work are cleared before a new job
+
 ## [1.2.1] - 2026-12-13
 
 ### Fixed
