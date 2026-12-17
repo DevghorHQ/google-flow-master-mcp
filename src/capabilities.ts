@@ -30,7 +30,7 @@ export function parseOutputCount(value: string): number | undefined {
 }
 
 export function parseDurationSeconds(value: string): number | undefined {
-  const match = value.match(/\b(4|6|8|10)\s*(?:s|sec|seconds?|seg|segundos?)\b/i);
+  const match = value.match(/\b([1-9]\d{0,2})\s*(?:s|sec|seconds?|seg|segundos?)\b/i);
   return match?.[1] ? Number.parseInt(match[1], 10) : undefined;
 }
 

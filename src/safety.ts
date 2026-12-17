@@ -10,13 +10,14 @@ import type { GenerationRequest, MediaType } from "./types.js";
 
 export type SpendKind = "generate" | "upscale";
 
+/** null = no daily count limit: the account's own Flow credits are the only limit. */
 export interface AccountLimits {
   /** Max video generations (each output counts) per local calendar day. */
-  videosPerDay: number;
+  videosPerDay: number | null;
   /** Max image generations (each output counts) per local calendar day. */
-  imagesPerDay: number;
+  imagesPerDay: number | null;
   /** Max upscales per local calendar day. */
-  upscalesPerDay: number;
+  upscalesPerDay: number | null;
   /** Optional cap on estimated credits per day; null = no credit cap. */
   creditsPerDay: number | null;
 }
@@ -90,7 +91,8 @@ export interface UsageSummary {
   day: string;
   used: { videos: number; images: number; upscales: number; estimatedCredits: number };
   limits: AccountLimits;
-  remaining: { videos: number; images: number; upscales: number; estimatedCredits: number | null };
+  /** null = no limit. */
+  remaining: { videos: number | null; images: number | null; upscales: number | null; estimatedCredits: number | null };
 }
 
 export function localDay(date = new Date()): string {
@@ -122,10 +124,13 @@ export function mergePolicy(raw: unknown): SafetyPolicy {
   const input = (raw && typeof raw === "object" ? raw : {}) as Partial<SafetyPolicy>;
   const num = (value: unknown, fallback: number, min: number, max: number): number =>
     typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
+  // Only an explicit null lifts a limit; a missing or invalid value keeps the base.
+  const perDay = (value: unknown, base: number | null, max: number): number | null =>
+    value === null || (base === null && !Number.isFinite(value)) ? null : num(value, base ?? 0, 0, max);
   const limits = (value: Partial<AccountLimits> | undefined, base: AccountLimits): AccountLimits => ({
-    videosPerDay: num(value?.videosPerDay, base.videosPerDay, 0, 1000),
-    imagesPerDay: num(value?.imagesPerDay, base.imagesPerDay, 0, 5000),
-    upscalesPerDay: num(value?.upscalesPerDay, base.upscalesPerDay, 0, 1000),
+    videosPerDay: perDay(value?.videosPerDay, base.videosPerDay, 1000),
+    imagesPerDay: perDay(value?.imagesPerDay, base.imagesPerDay, 5000),
+    upscalesPerDay: perDay(value?.upscalesPerDay, base.upscalesPerDay, 1000),
     creditsPerDay: value?.creditsPerDay === null || value?.creditsPerDay === undefined
       ? base.creditsPerDay
       : num(value.creditsPerDay, 0, 0, 1_000_000),
@@ -179,16 +184,17 @@ export function summarize(entries: LedgerEntry[], policy: SafetyPolicy, accountI
     used.estimatedCredits += entry.estimatedCredits ?? 0;
   }
   const limits = limitsFor(policy, accountId);
+  const left = (limit: number | null, spent: number): number | null => limit === null ? null : Math.max(0, limit - spent);
   return {
     accountId,
     day,
     used,
     limits,
     remaining: {
-      videos: Math.max(0, limits.videosPerDay - used.videos),
-      images: Math.max(0, limits.imagesPerDay - used.images),
-      upscales: Math.max(0, limits.upscalesPerDay - used.upscales),
-      estimatedCredits: limits.creditsPerDay === null ? null : Math.max(0, limits.creditsPerDay - used.estimatedCredits),
+      videos: left(limits.videosPerDay, used.videos),
+      images: left(limits.imagesPerDay, used.images),
+      upscales: left(limits.upscalesPerDay, used.upscales),
+      estimatedCredits: left(limits.creditsPerDay, used.estimatedCredits),
     },
   };
 }
@@ -201,13 +207,10 @@ export function assertWithinBudget(summary: UsageSummary, kind: SpendKind, media
       "The assistant must not edit policy.json on its own.",
     ]);
   };
-  if (kind === "upscale") {
-    if (units > summary.remaining.upscales) over("upscale", summary.remaining.upscales);
-  } else if (mediaType === "video") {
-    if (units > summary.remaining.videos) over("video", summary.remaining.videos);
-  } else if (units > summary.remaining.images) {
-    over("image", summary.remaining.images);
-  }
+  const [what, left] = kind === "upscale" ? ["upscale", summary.remaining.upscales] as const
+    : mediaType === "video" ? ["video", summary.remaining.videos] as const
+    : ["image", summary.remaining.images] as const;
+  if (left !== null && units > left) over(what, left);
   if (summary.remaining.estimatedCredits !== null && credits !== null && credits > summary.remaining.estimatedCredits) {
     throw new FlowError("budget_exceeded", `Estimated credits (${credits}) exceed what is left of today's credit cap for '${summary.accountId}' (${summary.remaining.estimatedCredits}).`);
   }

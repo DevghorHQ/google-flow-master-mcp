@@ -10,6 +10,6 @@ DevGhor Flow Master stands on the work of these open-source projects.
 
 All three are MIT-licensed. Their copyright lines are kept in [LICENSE](LICENSE): miyakejima wrote the code this project is based on; Abdureda and Mitanshp5 inspired the approval, budget and review features; DevGhor wrote the safety layer and the changes listed below.
 
-Changes in DevGhor Flow Master: `src/safety.ts`, `src/review.ts`, tools in `src/index.ts`, rules in `src/agent-contract.ts`, a crash fix in `src/browser-manager.ts` (missing browser no longer kills the server), and tests `tests/safety.test.ts`, `tests/master-flow.test.ts`.
+Changes in DevGhor Flow Master: `src/safety.ts`, `src/review.ts`, tools in `src/server.ts`, the connection supervisor in `src/index.ts`, rules in `src/agent-contract.ts`, a crash fix in `src/browser-manager.ts` (missing browser no longer kills the server), and tests `tests/safety.test.ts`, `tests/master-flow.test.ts`.
 
 The DevGhor Flow Login Bridge extension uses the Google Flow icon only to show which service it connects to. Google, Google Flow and the Flow icon are trademarks of Google LLC; this project is unofficial and not endorsed by Google.

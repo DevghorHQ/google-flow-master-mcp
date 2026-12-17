@@ -14,4 +14,8 @@ test("parses structural duration and output labels", () => {
   assert.equal(parseOutputCount("x4"), 4);
   assert.equal(parseDurationSeconds("Vídeo · 8s"), 8);
   assert.equal(parseDurationSeconds("Video · 10 sec"), 10);
+  for (let seconds = 3; seconds <= 15; seconds += 1) {
+    assert.equal(parseDurationSeconds(`Length\n${seconds} Sec`), seconds);
+  }
+  assert.equal(parseDurationSeconds("Video · 720p"), undefined);
 });

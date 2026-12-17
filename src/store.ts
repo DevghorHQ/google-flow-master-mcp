@@ -8,7 +8,7 @@ import type { AccountConnectionStatus, AccountInfo, AccountOptions, AccountRecor
 
 export const CONNECTION_RECORD_FILE = "flow-connections.json";
 
-function platformDataDir(): string {
+export function platformDataDir(): string {
   if (process.env.FLOW_MCP_DATA_DIR) return path.resolve(process.env.FLOW_MCP_DATA_DIR);
   if (process.platform === "win32") {
     return path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "devghor-flow-master");

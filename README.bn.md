@@ -116,6 +116,12 @@ Claude Desktop, Antigravity বা Codex-এ যোগ করার নিয়
 }
 ```
 
+Flow-এর ক্রেডিট থাকা পর্যন্ত কাজ করতে চাইলে দৈনিক লিমিটগুলো `null` করে দিন। প্রতিবার আপনার অনুমতি আগের মতোই লাগবে:
+
+```json
+"defaultLimits": { "videosPerDay": null, "imagesPerDay": null, "upscalesPerDay": null, "creditsPerDay": null }
+```
+
 `estimatedCredits`-এর সংখ্যাগুলো উদাহরণ মাত্র। আপনার অ্যাকাউন্টে Flow আসলে যত ক্রেডিট দেখায়, সেই সংখ্যা বসাবেন।
 
 ## ব্যবহারের পাঠ: প্রথম ছবি আর ভিডিও

@@ -60,7 +60,7 @@ With several accounts the agent either asks which one to use for each task or ta
 |---|---|
 | **Prepare, then confirm** | `flow_prepare_*` never opens Flow and never spends. It returns a summary and a `preparationId`. Only `flow_confirm`, after you say yes, spends credits. |
 | **Runs once** | Confirming the same preparation twice, even at the same moment, never charges twice. |
-| **Daily limits per account** | Defaults: 10 videos, 30 images, 10 upscales per day, at most 2 outputs per request. Optional estimated-credit cap. |
+| **Daily limits per account** | Defaults: 10 videos, 30 images, 10 upscales per day, at most 2 outputs per request. `null` removes a limit. Optional estimated-credit cap. |
 | **Duplicate guard** | The same prompt again within 10 minutes is blocked unless you explicitly want another paid version. |
 | **Only you change limits** | `policy.json` cannot be written by any tool. Agents are told never to edit it or to hop accounts to dodge a limit. |
 | **Ledger** | Every spend is written to `ledger.jsonl` before the browser moves. Runs that fail before Flow's Generate button is clicked are refunded in the ledger. |
@@ -131,13 +131,19 @@ Run `flow_get_policy` to see where the file is. Edit it by hand; changes apply i
 }
 ```
 
+To work until your Flow credits run out, set the daily limits to `null`. You still approve every request:
+
+```json
+"defaultLimits": { "videosPerDay": null, "imagesPerDay": null, "upscalesPerDay": null, "creditsPerDay": null }
+```
+
 The numbers in `estimatedCredits` are placeholders. Put in what Flow actually shows for your account.
 
 ## Development
 
 ```bash
 npm ci
-npm run check   # typecheck + build + 54 tests
+npm run check   # typecheck + build + 61 tests
 ```
 
 The Flow-driving engine started from [miyakejima/google-flow-mcp](https://github.com/miyakejima/google-flow-mcp) and was adapted to the flow.google.com prompt box (`src/flow-adapter.ts`, `src/navigation.ts`). The safety layer lives in `src/safety.ts`, the review tool in `src/review.ts`. Live Flow tests need a real account and spend credits, so they are never run in CI. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

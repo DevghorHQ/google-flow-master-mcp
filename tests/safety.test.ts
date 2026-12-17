@@ -113,6 +113,29 @@ test("garbage policy values are clamped to safe ranges", async (t) => {
   assert.equal(policy.defaultLimits.videosPerDay, 0);
 });
 
+test("an explicit null lifts a daily limit; a missing or invalid value does not", async (t) => {
+  const gate = await gateIn(t, {
+    defaultLimits: { videosPerDay: null, imagesPerDay: "many" },
+    accounts: { studio: { videosPerDay: 1 }, other: { imagesPerDay: null } },
+  });
+  const { defaultLimits, accounts } = await gate.policy();
+  assert.equal(defaultLimits.videosPerDay, null);
+  assert.equal(defaultLimits.imagesPerDay, 30);
+  assert.equal(defaultLimits.upscalesPerDay, 10);
+  assert.equal(accounts.other?.videosPerDay, null);
+  assert.equal(accounts.other?.imagesPerDay, null);
+  for (let shot = 0; shot < 12; shot += 1) {
+    const { preparation } = await gate.prepareGeneration(request({ prompt: `shot ${shot}` }));
+    await gate.claim(preparation.id, false);
+  }
+  const usage = await gate.usage("personal");
+  assert.equal(usage.used.videos, 12);
+  assert.equal(usage.remaining.videos, null);
+  const one = await gate.prepareGeneration(request({ accountId: "studio" }));
+  await gate.claim(one.preparation.id, false);
+  await assert.rejects(gate.prepareGeneration(request({ accountId: "studio", prompt: "two" })), code("budget_exceeded"));
+});
+
 test("contact-sheet frame times are evenly spread", () => {
   assert.deepEqual(frameTimesSafe(9, 2), [3, 6]);
   assert.deepEqual(frameTimesSafe(0, 8), []);

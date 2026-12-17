@@ -2,6 +2,17 @@
 
 All notable changes to DevGhor Flow Master are documented here. Versions 0.x are the upstream history of miyakejima/google-flow-mcp, on which this project is based.
 
+## [1.3.1] - 2026-12-17
+
+### Added
+
+- `null` for `videosPerDay`, `imagesPerDay` or `upscalesPerDay` in `policy.json` removes that daily limit, so work can go on until the account's Flow credits run out. The defaults stay 10 / 30 / 10, and every request still needs a yes
+- The chat connects to a small supervisor (`src/index.ts`) that runs the real server (`src/server.ts`) behind it. A new build is picked up with the next request, and a crashed server starts again, without reconnecting or a new login. A running job is never cut off, and an interrupted request is never sent again
+
+### Fixed
+
+- Clip lengths other than 4, 6, 8 and 10 seconds could not be read, so setting one (for example 9) stopped the job and every later one
+
 ## [1.3.0] - 2026-12-17
 
 ### Added
