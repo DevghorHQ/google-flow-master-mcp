@@ -28,6 +28,14 @@ powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
 powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -DataDir "D:\AI\flow-master-data"
 ```
 
+To register it in **every installed agent** (Claude Code, Codex, OpenCode, VS Code agent mode, Antigravity and Gemini CLI) with one shared data folder, add `-AllAgents`. Only agents whose config folder exists are written, other MCP entries are kept, and each changed file is copied to `<file>.bak` first:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -DataDir "D:\AI\flow-master-data" -AllAgents
+# registration only, after a build (also on macOS / Linux):
+npm run register:agents -- --data-dir "D:\AI\flow-master-data" [--browser <exe>] [--only claude,codex,opencode,vscode,gemini] [--dry-run]
+```
+
 It checks Node.js, runs `npm ci` and all tests, then registers `flow-master` for every project. With the `claude` command it uses `claude mcp add --scope user`; with only the Claude desktop app it writes the same entry into `~\.claude.json` (other servers are kept). Restart Claude afterwards.
 
 The server finds the browser the extension runs in (from the running program, else its usual install folder) and uses that same browser for Flow. Only if it cannot find it, tell the installer where it is:

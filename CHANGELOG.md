@@ -2,6 +2,17 @@
 
 All notable changes to DevGhor Flow Master are documented here. Versions 0.x are the upstream history of miyakejima/google-flow-mcp, on which this project is based.
 
+## [1.4.1] - 2026-12-19
+
+### Added
+
+- `scripts/register-agents.mjs` (`npm run register:agents`): registers Flow Master in every installed agent at once (Claude Code, Codex, OpenCode, VS Code agent mode, Antigravity, Gemini CLI) with one shared data folder, so an email connected from one agent is ready in all of them. Other MCP entries are kept, each changed file is backed up to `<file>.bak`, an existing Codex `[mcp_servers.flow-master]` table is replaced instead of duplicated, and `--only`, `--browser` and `--dry-run` are supported
+- `install-windows.ps1 -AllAgents` runs it after the checks
+
+### Changed
+
+- README, README.bn and INSTALL describe the one-time connection with automatic sync and the all-agent install
+
 ## [1.4.0] - 2026-12-19
 
 ### Added

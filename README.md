@@ -47,7 +47,8 @@ Run `flow_inspect_account` (free) to see exactly what your own account offers; m
 2. Ask your agent to connect Google Flow. It shows a short checklist: which browser, profile and emails; where to keep the record; how to choose the account; your image and video defaults.
 3. In the popup, pick the email under **Google account to use for Flow** and click **Connect Google Flow**. When it says *Session sent*, tell the agent *connected*. Repeat in other browsers or profiles to add more emails; a free account has about 50 credits, paid plans 250 to 1,000 or more a month.
 4. The email is selected and verified invisibly in the server's own profile. Google's account chooser only opens if that fails. The browser and profile are found from the extension itself; if a browser has several matching profiles, the agent asks you for the profile name.
-5. The connection is saved, so you do not reconnect every day. The agent also writes `flow-connections.json` (emails, browsers, profiles, credits, defaults; never cookies or passwords) into the folder you chose.
+5. **Each email is connected and verified once.** Google refreshes its sign-in only in your real browser, so the extension (v1.3.0+) keeps every already connected email in step by itself: when the browser starts, every 3 minutes, and whenever Google renews its cookies, it sends the fresh session to the Flow MCP running on this computer (127.0.0.1 only). If Google still signs the server's copy out, the server revives it from that session before the next job, with no reconnect and no new verification. It never connects a new email by itself. The popup shows *Auto-sync* with the last sync time. After updating, click ↻ on the extension in `chrome://extensions` once.
+6. The agent also writes `flow-connections.json` (emails, browsers, profiles, credits, defaults; never cookies or passwords) into the folder you chose.
 
 With several accounts the agent either asks which one to use for each task or takes the one with the most credits, as you chose. It never switches account because a daily limit was reached.
 
@@ -93,6 +94,13 @@ With several accounts the agent either asks which one to use for each task or ta
 git clone https://github.com/DevGhorHQ/google-flow-master-mcp.git
 cd google-flow-master-mcp
 powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
+```
+
+**Every agent at once (Claude Code, Codex, OpenCode, VS Code, Antigravity / Gemini CLI):** add `-AllAgents`. Every installed agent gets the same `flow-master` entry and one shared data folder, so an email connected from one agent is ready in all of them:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -AllAgents
+# already installed? just register: npm run register:agents -- --data-dir "D:\AI\flow-master-data"
 ```
 
 No `claude` command (desktop app only)? The installer then registers the server in `~\.claude.json` itself; restart the app. The server uses the same browser the extension runs in, so `-Browser` is only needed if it cannot find that browser.

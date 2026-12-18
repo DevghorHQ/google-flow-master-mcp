@@ -3,11 +3,13 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -DataDir "D:\AI\flow-master-data"
 #   ... -Browser "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe"   (Brave, Edge or another Chromium)
+#   ... -AllAgents   (also Codex, OpenCode, VS Code, Antigravity / Gemini CLI: every installed agent, one shared data folder)
 # Without the `claude` command (Claude desktop app only) it writes the entry into ~\.claude.json itself.
 param(
   [string]$DataDir = "$env:LOCALAPPDATA\devghor-flow-master",
   [string]$Name = "flow-master",
-  [string]$Browser = ""
+  [string]$Browser = "",
+  [switch]$AllAgents
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -35,7 +37,12 @@ if ($Browser -and -not (Test-Path $Browser)) { throw "Browser not found: $Browse
 $envArgs = @("-e", "FLOW_MCP_DATA_DIR=$DataDir")
 if ($Browser) { $envArgs += @("-e", "FLOW_MCP_BROWSER_EXECUTABLE=$Browser") }
 
-if (Get-Command claude -ErrorAction SilentlyContinue) {
+if ($AllAgents) {
+  $regArgs = @("scripts\register-agents.mjs", "--data-dir", $DataDir, "--name", $Name)
+  if ($Browser) { $regArgs += @("--browser", $Browser) }
+  node @regArgs
+  if ($LASTEXITCODE -ne 0) { throw "Registering the agents failed." }
+} elseif (Get-Command claude -ErrorAction SilentlyContinue) {
   claude mcp remove --scope user $Name 2>$null | Out-Null
   claude mcp add --scope user $Name @envArgs -- node "$entry"
 } else {
@@ -62,7 +69,12 @@ fs.writeFileSync(file, JSON.stringify(json, null, 2));
 $ext = Join-Path $repo "extension"
 Set-Clipboard -Value $ext
 Write-Host ""
-Write-Host "Done. Claude Code now has the '$Name' MCP server in every project." -ForegroundColor Green
+if ($AllAgents) {
+  Write-Host "Done. Every installed agent now has the '$Name' MCP server, sharing one data folder." -ForegroundColor Green
+} else {
+  Write-Host "Done. Claude Code now has the '$Name' MCP server in every project." -ForegroundColor Green
+  Write-Host "Other agents too (Codex, OpenCode, VS Code, Antigravity): run again with -AllAgents"
+}
 Write-Host "Data folder: $DataDir  (policy.json and ledger.jsonl live here)"
 Write-Host ""
 Write-Host "Last step, once: in the browser where you are signed in to Google (Chrome: chrome://extensions, Brave: brave://extensions, Edge: edge://extensions)"
