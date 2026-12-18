@@ -92,3 +92,23 @@ test("cookie bridge status lists the server's accounts and refreshes one on requ
   });
   assert.equal(((await refreshed.json()) as { credits: number }).credits, 45);
 });
+
+test("automatic sync reaches the hook only with an email and never queues a new connection", async (context) => {
+  const bridge = new CookieBridge([0]);
+  context.after(async () => bridge.close());
+  const seen: string[] = [];
+  bridge.setHooks({ sync: async (session) => { seen.push(session.account?.email ?? ""); return { status: "connected" }; } });
+  const port = await bridge.start();
+  const cookies = [{ name: "SID", value: "v", domain: ".google.com", path: "/" }];
+  const post = (body: unknown) => fetch(`http://127.0.0.1:${port}/sync`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: ORIGIN },
+    body: JSON.stringify(body),
+  });
+  assert.equal((await post({ cookies })).status, 400);
+  const response = await post({ cookies, account: { email: "Me@Gmail.com", index: 0 } });
+  assert.equal(response.status, 200);
+  assert.equal(((await response.json()) as { status: string }).status, "connected");
+  assert.deepEqual(seen, ["me@gmail.com"]);
+  assert.equal(bridge.takeSessions().length, 0);
+});

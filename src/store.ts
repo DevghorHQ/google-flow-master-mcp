@@ -112,7 +112,7 @@ export class FlowStore {
   }
 
   async updateAccountDetails(accountId: string, patch: Partial<Pick<AccountRecord,
-    "email" | "displayName" | "plan" | "credits" | "creditsResetText" | "creditsCheckedAt" | "browserName" | "browserProfile" | "browserProfileCandidates" | "extensionId" | "browserExecutablePath" | "dailyProject">>): Promise<void> {
+    "email" | "displayName" | "plan" | "credits" | "creditsResetText" | "creditsCheckedAt" | "browserName" | "browserProfile" | "browserProfileCandidates" | "extensionId" | "browserExecutablePath" | "dailyProject" | "lastSessionSyncAt">>): Promise<void> {
     await this.withAccountsLock(async () => {
       const file = await this.listAccounts();
       const account = file.accounts.find((item) => item.id === accountId);

@@ -43,6 +43,8 @@ export interface AccountRecord {
   browserProfile?: string;
   browserProfileCandidates?: string[];
   extensionId?: string;
+  /** When the login bridge last sent this account's fresh session on its own. */
+  lastSessionSyncAt?: string;
 }
 
 export interface AccountInfo {

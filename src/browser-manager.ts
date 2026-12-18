@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, open, readFile, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
+import { mkdir, open, readFile, rename, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -10,12 +10,42 @@ import { validateAccountId } from "./paths.js";
 import { FlowStore } from "./store.js";
 import { FLOW_URL } from "./types.js";
 import { isFlowUrl } from "./navigation.js";
-import type { TransferredCookie } from "./types.js";
+import type { TransferredBrowserSession, TransferredCookie } from "./types.js";
 
 interface AccountBrowser {
   context: BrowserContext;
   page: Page;
   close: () => Promise<void>;
+  /** A browser profile this server owns (not a user's attached browser). */
+  managed: boolean;
+}
+
+/** A synced session older than this is ignored; the user's browser re-sends far more often. */
+const SYNC_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1_000;
+const GOOGLE_AUTH_COOKIES = new Set(["SID", "__Secure-1PSID", "__Secure-3PSID"]);
+
+/** Converts cookies sent by the extension into Playwright's form. */
+export function toPlaywrightCookies(cookies: TransferredCookie[]): Parameters<BrowserContext["addCookies"]>[0] {
+  const now = Date.now() / 1_000;
+  return cookies
+    .filter((cookie) => !cookie.expirationDate || cookie.expirationDate <= 0 || cookie.expirationDate > now)
+    .map((cookie) => {
+      const common = {
+        name: cookie.name,
+        value: cookie.value,
+        secure: cookie.secure ?? true,
+        httpOnly: cookie.httpOnly ?? false,
+        sameSite: cookie.sameSite === "strict" ? "Strict" as const
+          : cookie.sameSite === "lax" ? "Lax" as const
+            : "None" as const,
+        ...(cookie.expirationDate && cookie.expirationDate > 0 ? { expires: cookie.expirationDate } : {}),
+      };
+      if (cookie.hostOnly) {
+        const host = cookie.domain.replace(/^\./, "");
+        return { ...common, url: `https://${host}${cookie.path || "/"}` };
+      }
+      return { ...common, domain: cookie.domain, path: cookie.path || "/" };
+    });
 }
 
 interface SharedBrowserSession {
@@ -100,13 +130,38 @@ async function waitForCdp(endpoint: string, process: ChildProcess, timeoutMs = 2
 }
 
 async function closeManagedBrowser(browser: Browser, process: ChildProcess): Promise<void> {
+  // Ask Chrome to exit cleanly so newly imported cookies and bound-session
+  // state are flushed to the profile before the next launch.
+  try {
+    const session = await browser.newBrowserCDPSession();
+    await session.send("Browser.close").catch(() => undefined);
+  } catch {
+    // Fall through to the disconnect below.
+  }
   await browser.close().catch(() => undefined);
-  if (process.exitCode === null && !process.killed) process.kill();
+  if (process.exitCode !== null) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      if (process.exitCode === null && !process.killed) {
+        try {
+          process.kill();
+        } catch {
+          // Already gone.
+        }
+      }
+      resolve();
+    }, 8_000);
+    process.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
 }
 
 export class BrowserManager {
   private readonly browsers = new Map<string, AccountBrowser>();
   private readonly queues = new Map<string, Promise<void>>();
+  private readonly syncApplied = new Set<string>();
 
   constructor(private readonly store: FlowStore) {}
 
@@ -116,6 +171,89 @@ export class BrowserManager {
 
   private sessionFile(accountId: string): string {
     return path.join(this.sessionDirectory(), `${validateAccountId(accountId)}.json`);
+  }
+
+  private cookiesFile(accountId: string): string {
+    return path.join(this.sessionDirectory(), `${validateAccountId(accountId)}.cookies.json`);
+  }
+
+  private syncFile(accountId: string): string {
+    return path.join(this.sessionDirectory(), `${validateAccountId(accountId)}.sync.json`);
+  }
+
+  /** Keeps a copy of the live session cookies so a relaunched browser starts signed in. */
+  async captureCookies(accountId: string, page: Page): Promise<void> {
+    try {
+      const cookies = await page.context().cookies();
+      if (!cookies.length) return;
+      await mkdir(this.sessionDirectory(), { recursive: true });
+      await writeFile(this.cookiesFile(accountId), JSON.stringify(cookies), { encoding: "utf8", mode: 0o600 });
+    } catch {
+      // Best effort: the browser profile still keeps its own cookies.
+    }
+  }
+
+  /**
+   * Saves the newest session the login bridge sent for a connected account.
+   * Google refreshes its short-lived sign-in cookies only in the user's own
+   * browser, so this copy is what keeps the Flow profile signed in for good.
+   * When the account's browser is open in this process, it gets them at once.
+   */
+  async saveSyncedSession(accountId: string, session: TransferredBrowserSession): Promise<void> {
+    await mkdir(this.sessionDirectory(), { recursive: true });
+    const file = this.syncFile(accountId);
+    const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(temporary, JSON.stringify(session), { encoding: "utf8", mode: 0o600 });
+    await rename(temporary, file);
+    const open = this.browsers.get(accountId);
+    if (open && !open.page.isClosed() && open.managed) {
+      await open.context.addCookies(toPlaywrightCookies(session.cookies)).catch(() => undefined);
+      this.syncApplied.add(accountId);
+    }
+  }
+
+  /** The newest synced session, when it is recent enough to still be signed in. */
+  async readSyncedSession(accountId: string, maxAgeMs = SYNC_MAX_AGE_MS): Promise<TransferredBrowserSession | undefined> {
+    try {
+      const session = JSON.parse(await readFile(this.syncFile(accountId), "utf8")) as TransferredBrowserSession;
+      if (!Array.isArray(session.cookies) || !session.cookies.length) return undefined;
+      if (Date.now() - Date.parse(session.receivedAt) > maxAgeMs) return undefined;
+      return session;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** True once after synced cookies replaced the ones a page was using. */
+  consumeSyncApplied(accountId: string): boolean {
+    return this.syncApplied.delete(accountId);
+  }
+
+  /**
+   * Gives a freshly launched profile the best session there is: the bridge's
+   * synced copy when it is newer than the profile's last good state, else the
+   * last captured copy only when the profile lost its own Google sign-in.
+   * A stale copy is never laid over newer cookies the profile already holds.
+   */
+  private async restoreSession(accountId: string, context: BrowserContext): Promise<void> {
+    const capturedAt = await stat(this.cookiesFile(accountId)).then((info) => info.mtimeMs).catch(() => 0);
+    const synced = await this.readSyncedSession(accountId);
+    if (synced && Date.parse(synced.receivedAt) > capturedAt) {
+      await context.addCookies(toPlaywrightCookies(synced.cookies)).catch(() => undefined);
+      this.syncApplied.add(accountId);
+      return;
+    }
+    const signedIn = (await context.cookies("https://accounts.google.com").catch(() => []))
+      .some((cookie) => GOOGLE_AUTH_COOKIES.has(cookie.name));
+    if (signedIn || !capturedAt) return;
+    try {
+      const cookies = JSON.parse(await readFile(this.cookiesFile(accountId), "utf8")) as Parameters<BrowserContext["addCookies"]>[0];
+      const now = Date.now() / 1_000;
+      const live = Array.isArray(cookies) ? cookies.filter((cookie) => !cookie.expires || cookie.expires < 0 || cookie.expires > now) : [];
+      if (live.length) await context.addCookies(live);
+    } catch {
+      // No usable copy: the profile supplies its own cookies.
+    }
   }
 
   private launchLockFile(accountId: string): string {
@@ -163,7 +301,8 @@ export class BrowserManager {
         ?? context.pages()[0]
         ?? (await context.newPage());
       this.preparePage(page);
-      this.browsers.set(accountId, { context, page, close: async () => undefined });
+      // Another MCP process launched this profile; it is still one of ours.
+      this.browsers.set(accountId, { context, page, close: async () => undefined, managed: true });
       return page;
     } catch {
       return null;
@@ -208,7 +347,7 @@ export class BrowserManager {
         const page = context.pages().find((candidate) => isFlowUrl(candidate.url()))
           ?? (await context.newPage());
         this.preparePage(page);
-        this.browsers.set(accountId, { context, page, close: async () => undefined });
+        this.browsers.set(accountId, { context, page, close: async () => undefined, managed: false });
         return page;
       }
 
@@ -232,7 +371,8 @@ export class BrowserManager {
         "--no-first-run",
         "--no-default-browser-check",
         ...(process.env.FLOW_MCP_HEADLESS === "1" || account.headlessAfterLogin ? ["--headless=new"] : []),
-        `--app=${FLOW_URL}`,
+        // Start blank so session cookies can be restored before the first Flow request.
+        "--app=about:blank",
       ];
       const processHandle = spawn(executablePath, args, {
         stdio: "ignore",
@@ -256,6 +396,7 @@ export class BrowserManager {
         await closeManagedBrowser(browser, processHandle);
         throw new FlowError("browser_error", "Managed Chromium started without a usable browser context.");
       }
+      await this.restoreSession(accountId, context);
       const page = context.pages().find((candidate) => isFlowUrl(candidate.url()))
         ?? context.pages()[0]
         ?? (await context.newPage());
@@ -265,6 +406,7 @@ export class BrowserManager {
       this.browsers.set(accountId, {
         context,
         page,
+        managed: true,
         close: async () => {
           await closeManagedBrowser(browser, processHandle);
           await unlink(this.sessionFile(accountId)).catch(() => undefined);
@@ -292,23 +434,9 @@ export class BrowserManager {
     const managed = this.browsers.get(accountId);
     if (!managed) throw new FlowError("browser_error", `Browser context for '${accountId}' is unavailable.`);
     await managed.context.clearCookies();
-    await managed.context.addCookies(cookies.map((cookie) => {
-      const common = {
-        name: cookie.name,
-        value: cookie.value,
-        secure: cookie.secure ?? true,
-        httpOnly: cookie.httpOnly ?? false,
-        sameSite: cookie.sameSite === "strict" ? "Strict" as const
-          : cookie.sameSite === "lax" ? "Lax" as const
-            : "None" as const,
-        ...(cookie.expirationDate && cookie.expirationDate > 0 ? { expires: cookie.expirationDate } : {}),
-      };
-      if (cookie.hostOnly) {
-        const host = cookie.domain.replace(/^\./, "");
-        return { ...common, url: `https://${host}${cookie.path || "/"}` };
-      }
-      return { ...common, domain: cookie.domain, path: cookie.path || "/" };
-    }));
+    await managed.context.addCookies(toPlaywrightCookies(cookies));
+    // These cookies were just chosen on purpose; nothing synced earlier overrides them.
+    this.syncApplied.delete(accountId);
     return page;
   }
 

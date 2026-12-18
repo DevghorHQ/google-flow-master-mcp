@@ -40,6 +40,7 @@ function accountSummary(account: AccountRecord, defaultAccountId?: string) {
     ...(!account.browserProfile && account.browserProfileCandidates?.length ? { browserProfileCandidates: account.browserProfileCandidates } : {}),
     connectionStatus: account.connectionStatus ?? "unverified",
     isDefault: account.id === defaultAccountId,
+    ...(account.lastSessionSyncAt ? { lastSessionSyncAt: account.lastSessionSyncAt } : {}),
   };
 }
 
@@ -55,7 +56,28 @@ cookieBridge.setHooks({
     const file = await store.listAccounts();
     return accountSummary(await store.requireAccount(account.id), file.defaultAccountId);
   },
+  sync: async (session) => {
+    const email = session.account?.email;
+    const account = email ? await store.findAccountByEmail(email) : undefined;
+    // Only emails the user already connected and verified; never a new account.
+    if (!account || account.browserMode === "attach_cdp") return { status: "not_connected" };
+    await browsers.saveSyncedSession(account.id, session);
+    await store.updateAccountDetails(account.id, { lastSessionSyncAt: session.receivedAt });
+    const needsRevive = account.connectionStatus === "needs_reconnect" || account.connectionStatus === "unverified";
+    if (needsRevive) void flow.reviveAccount(account.id);
+    return { status: account.connectionStatus ?? "unverified", accountId: account.id, reviving: needsRevive };
+  },
 });
+
+// Accounts Google signed out while no agent was running come back by
+// themselves from the newest session the browser extension synced.
+setTimeout(() => {
+  void store.listAccounts().then(async (file) => {
+    for (const account of file.accounts) {
+      if (account.email && account.connectionStatus === "needs_reconnect") await flow.reviveAccount(account.id);
+    }
+  }).catch(() => undefined);
+}, 5_000).unref();
 
 /** Fills settings the request left out from the user's saved defaults. */
 async function withDefaults(mediaType: "image" | "video", input: { model?: string | undefined; aspectRatio?: string | undefined; outputs?: number | undefined; thinkingLevel?: string | undefined; durationSeconds?: number | undefined }) {
@@ -76,7 +98,7 @@ async function withDefaults(mediaType: "image" | "video", input: { model?: strin
 
 const server = new McpServer({
   name: "flow-master",
-  version: "1.3.1",
+  version: "1.4.0",
   description: "Automates Google Flow through user-owned, persistent Chromium sessions and saves generated media locally.",
 }, {
   instructions: FLOW_AGENT_INSTRUCTIONS,
@@ -405,16 +427,33 @@ server.registerTool(
     inputSchema: {
       accountId: accountId.optional().describe("Optional intended local account ID, used only to make the returned instructions specific."),
       label: z.string().max(100).optional().describe("Optional intended local label, used only in the returned connection plan."),
+      email: z.string().email().optional().describe("The Google email the user wants to connect. When it is already connected (or can be revived from its synced session), no new connection is started: each email is connected only once."),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-  async ({ accountId: id, label }) => {
+  async ({ accountId: id, label, email }) => {
     try {
+      if (email) {
+        const known = await store.findAccountByEmail(email);
+        if (known && (known.connectionStatus === "connected" || await flow.reviveAccount(known.id))) {
+          return ok({
+            status: "ALREADY_CONNECTED",
+            accountId: known.id,
+            email: known.email,
+            readyForGeneration: true,
+            connectionRequired: false,
+            nextTool: "flow_inspect_account",
+            agentInstruction: `${known.email} is already connected and stays connected automatically. DO NOT ask the user to connect it again.`,
+          });
+        }
+      }
       const accounts = await store.listAccounts();
       const connectedDefault = accounts.defaultAccountId
         ? accounts.accounts.find((account) => account.id === accounts.defaultAccountId && account.connectionStatus === "connected")
         : undefined;
-      if (connectedDefault && (!id || id === connectedDefault.id)) {
+      // A named email that is not connected yet always gets a new connection,
+      // even when another (default) account is already connected.
+      if (connectedDefault && !email && (!id || id === connectedDefault.id)) {
         return ok({
           status: "ALREADY_CONNECTED",
           accountId: connectedDefault.id,
@@ -574,7 +613,7 @@ server.registerTool(
   },
   async (input) => {
     try {
-      const account = await store.requireConnectedAccount(input.accountId);
+      const account = await flow.ensureConnectedAccount(input.accountId);
       const settings = await withDefaults("video", input);
       const request: GenerationRequest = {
         accountId: account.id,
@@ -619,7 +658,7 @@ server.registerTool(
   },
   async (input) => {
     try {
-      const account = await store.requireConnectedAccount(input.accountId);
+      const account = await flow.ensureConnectedAccount(input.accountId);
       const settings = await withDefaults("image", input);
       const request: GenerationRequest = {
         accountId: account.id,
@@ -686,7 +725,7 @@ server.registerTool(
     try {
       const job = await store.getJob(jobId);
       if (job.mediaType !== "video") throw new FlowError("validation_error", "Only video jobs can be upscaled.");
-      await store.requireConnectedAccount(job.accountId);
+      await flow.ensureConnectedAccount(job.accountId);
       return ok(await prepared(await gate.prepareUpscale(job.accountId, jobId, factor, timeout)));
     } catch (error) {
       return failed(error);
@@ -709,7 +748,7 @@ server.registerTool(
   async ({ preparationId, allowDuplicate }) => {
     try {
       const peeked = await gate.peek(preparationId);
-      if (!peeked.confirmedAt) await store.requireConnectedAccount(peeked.accountId);
+      if (!peeked.confirmedAt) await flow.ensureConnectedAccount(peeked.accountId);
       const { preparation, alreadyConfirmed } = await gate.claim(preparationId, allowDuplicate);
       if (alreadyConfirmed) {
         if (preparation.jobId) return ok({ note: "Already confirmed earlier; no new credits were spent.", job: await store.getJob(preparation.jobId) });

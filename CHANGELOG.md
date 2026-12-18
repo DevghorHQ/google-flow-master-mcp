@@ -2,6 +2,26 @@
 
 All notable changes to DevGhor Flow Master are documented here. Versions 0.x are the upstream history of miyakejima/google-flow-mcp, on which this project is based.
 
+## [1.4.0] - 2026-12-19
+
+### Added
+
+- **Connect each email once, stay connected.** The DevGhor Flow Login Bridge (extension v1.3.0) now has a background worker. When the browser starts, every 3 minutes, and whenever Google refreshes its sign-in cookies, it sends that browser's fresh Google session to every Flow MCP running on this computer (127.0.0.1 only), but only for emails that were already connected once. It never connects a new email by itself
+- Bridge endpoint `POST /sync`: takes such a fresh session for an already connected email, saves it privately next to the account's profile (`browser-sessions/<id>.sync.json`) and hands it at once to that account's open browser. A session for an unknown email is ignored
+- Automatic revive: when Google signs an account's copied session out, Flow Master brings it back from the newest synced session, without a reconnect or a new verification. This happens at server start, when a sync arrives, and before any image, video, upscale or project download; the right email is picked again with Google's account chooser
+- `flow_begin_account_connection` takes `email`: an email that is already connected (or can be revived) returns `ALREADY_CONNECTED` instead of a new connection
+- Accounts report `lastSessionSyncAt`
+- Popup: an "Auto-sync" row with the last sync time; a connected email shows "Connected · stays connected automatically" instead of a reconnect button, and an email that needs fixing sends a fresh session with no new verification
+
+### Fixed
+
+- A relaunched Flow profile could be given older saved cookies on top of newer ones it already had, which signed it out. Saved cookies are now used only when the profile lost its own sign-in, and a synced session only when it is newer
+- Connecting a second email returned `ALREADY_CONNECTED` for the default account, so the new email could not be connected
+- Connection failed with `net::ERR_ABORTED` when Google was still redirecting after the account chooser; that navigation is now retried
+- The managed browser now exits cleanly (CDP `Browser.close`) so new cookies are written to its profile, and starts on a blank page so a session can be restored before the first Flow request
+- Flow's newer home prompt box (no Agent settings) no longer stops the auto-approve check
+- Saved session files are written with owner-only permissions
+
 ## [1.3.1] - 2026-12-17
 
 ### Added

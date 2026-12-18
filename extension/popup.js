@@ -16,7 +16,20 @@ const ui = {
   reload: $("#reload"),
   accounts: $("#accounts"),
   accountList: $("#account-list"),
+  sync: $("#sync"),
 };
+
+async function showLastSync() {
+  const { lastSync } = await chrome.storage.local.get("lastSync").catch(() => ({}));
+  if (!lastSync?.at) return;
+  const minutes = Math.max(0, Math.round((Date.now() - Date.parse(lastSync.at)) / 60000));
+  ui.sync.textContent = `On · ${minutes < 1 ? "just now" : `${minutes} min ago`}`;
+}
+
+/** Asks the background worker to send this browser's fresh session now. */
+async function syncNow() {
+  return chrome.runtime.sendMessage({ type: "sync-now" }).catch(() => null);
+}
 
 let bridge = null;
 let googleAccounts = [];
@@ -156,8 +169,13 @@ function render() {
     setState(ui.flow, "Not connected", "bad");
     ui.creditsRow.classList.add("hidden");
   }
-  ui.connect.disabled = busy;
-  ui.connect.textContent = queued ? "Send session again" : known?.connectionStatus === "connected" ? "Reconnect this account" : "Connect Google Flow";
+  // An email is connected once; after that the background worker keeps it signed in.
+  const connected = known?.connectionStatus === "connected";
+  ui.connect.disabled = busy || connected;
+  ui.connect.textContent = queued ? "Send session again"
+    : connected ? "Connected · stays connected automatically"
+      : known ? "Fix connection (no re-verify)"
+        : "Connect Google Flow";
   renderAccountsList(status.accounts || []);
   if (!busy && queued) say("Session sent. Go back to your AI agent and say: connected.", "ok");
   else if (!busy && ui.message.classList.contains("bad")) say("");
@@ -187,6 +205,7 @@ function fillAccountPicker() {
 async function refresh() {
   bridge = await findBridge();
   render();
+  await showLastSync();
 }
 
 ui.account.addEventListener("change", () => {
@@ -202,6 +221,14 @@ ui.connect.addEventListener("click", async () => {
   try {
     bridge = bridge || await findBridge();
     if (!bridge) throw new Error("Flow MCP is not running. Ask your AI agent to start the Google Flow connection first.");
+    const email = selectedAccount()?.email;
+    if (email && (bridge.status.accounts || []).some((item) => item.email === email)) {
+      // Already connected once: just hand over the fresh session, no new verification.
+      const result = await syncNow();
+      if (!result?.emails?.includes(email)) throw new Error("Could not reach Flow MCP. Make sure your AI app is open, then try again.");
+      say("Fresh session sent. Flow MCP reconnects this email by itself in a minute.", "ok");
+      return;
+    }
     const cookies = await googleCookies();
     if (!cookies.length) throw new Error("No signed-in Google session was found in this browser profile.");
     const account = selectedAccount();

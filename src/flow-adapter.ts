@@ -30,6 +30,7 @@ import {
   FLOW_URL,
   THINKING_LEVELS,
   type AccountInfo,
+  type AccountRecord,
   type ConnectionResult,
   type FlowJob,
   type ProjectImagesRequest,
@@ -244,8 +245,75 @@ export class FlowAdapter {
     email?: string,
   ): Promise<AccountInfo> {
     const account = await this.store.requireAccount(accountId);
+    return this.browsers.runExclusive(account.id, () => this.connectFlowUnlocked(account.id, transferred, viaChooser, waitSeconds, email));
+  }
+
+  /**
+   * Brings a connected account back by itself after Google signed its copied
+   * session out, using the newest session the login bridge synced from the
+   * user's own browser. It never adds an account or switches to another email.
+   */
+  async reviveAccount(accountId: string): Promise<boolean> {
+    const running = this.reviving.get(accountId);
+    if (running) return running;
+    const attempt = this.browsers.runExclusive(accountId, () => this.reviveUnlocked(accountId))
+      .catch(() => false)
+      .finally(() => this.reviving.delete(accountId));
+    this.reviving.set(accountId, attempt);
+    return attempt;
+  }
+
+  private readonly reviving = new Map<string, Promise<boolean>>();
+
+  /** Caller must hold the account's exclusive lock. */
+  private async reviveUnlocked(accountId: string, pageSignedOut = false): Promise<boolean> {
+    const account = await this.store.requireAccount(accountId);
+    // The record can still say connected while the page already shows Google signed it out.
+    if (account.connectionStatus === "connected" && !pageSignedOut) return true;
+    if (account.browserMode === "attach_cdp" || !account.email) return false;
+    const session = await this.browsers.readSyncedSession(account.id);
+    if (!session || session.account?.email !== account.email) return false;
+    try {
+      await this.store.setHeadlessAfterLogin(account.id, true);
+      await this.connectFlowUnlocked(account.id, session, true, 45, account.email, false);
+    } catch {
+      return false;
+    }
+    return (await this.store.requireAccount(account.id)).connectionStatus === "connected";
+  }
+
+  /**
+   * The connected account to use, reviving it from a synced session first when
+   * Google signed it out. Errors stay the same when nothing can be revived.
+   */
+  async ensureConnectedAccount(accountId?: string): Promise<AccountRecord> {
+    try {
+      return await this.store.requireConnectedAccount(accountId);
+    } catch (error) {
+      if (!(error instanceof FlowError) || error.code !== "login_required") throw error;
+      const file = await this.store.listAccounts();
+      const candidates = accountId
+        ? file.accounts.filter((account) => account.id === accountId)
+        : file.accounts.filter((account) => account.email && account.connectionStatus !== "connected");
+      for (const candidate of candidates) {
+        if (await this.reviveAccount(candidate.id)) return this.store.requireConnectedAccount(accountId ?? candidate.id);
+      }
+      throw error;
+    }
+  }
+
+  /** Caller must hold the account's exclusive lock. */
+  private async connectFlowUnlocked(
+    accountId: string,
+    transferred: TransferredBrowserSession | undefined,
+    viaChooser: boolean,
+    waitSeconds: number,
+    email?: string,
+    makeDefault = true,
+  ): Promise<AccountInfo> {
+    const account = await this.store.requireAccount(accountId);
     const attached = account.browserMode === "attach_cdp";
-    return this.browsers.runExclusive(account.id, async () => {
+    {
       if (!attached) await this.browsers.reset(account.id);
       const page = transferred
         ? await this.browsers.importCookies(account.id, transferred.cookies)
@@ -274,14 +342,19 @@ export class FlowAdapter {
           if (await tile.isVisible().catch(() => false)) await tile.click().catch(() => undefined);
           continue;
         }
+        // Google may still be redirecting when the chooser finishes; a navigation
+        // that the page itself replaced (ERR_ABORTED) is retried on the next pass.
+        const toFlow = (): Promise<unknown> => page.goto(FLOW_URL, { waitUntil: "domcontentloaded" }).catch((error: unknown) => {
+          if (!/ERR_ABORTED|interrupted by another navigation/i.test(String(error))) throw error;
+        });
         if (!chooserCompleted && /^https:\/\/myaccount\.google\.com(?:\/|$)/i.test(page.url())) {
           chooserCompleted = true;
-          await page.goto(FLOW_URL, { waitUntil: "domcontentloaded" });
+          await toFlow();
         }
         if (/^https:\/\/myaccount\.google\.com(?:\/|$)/i.test(page.url())) {
-          await page.goto(FLOW_URL, { waitUntil: "domcontentloaded" });
+          await toFlow();
         }
-        access = await this.pageAccessState(page);
+        access = await this.pageAccessState(page).catch(() => ({ signedIn: false, workspaceAvailable: false, pageKind: "signed_out" as const }));
         if (chooserCompleted && access.signedIn && !access.workspaceAvailable) {
           noWorkspaceSince ??= Date.now();
           if (Date.now() - noWorkspaceSince >= 5_000) break;
@@ -316,13 +389,14 @@ export class FlowAdapter {
         return info;
       }
       await this.store.recordAccountInfo(account.id, info);
-      await this.store.markAccountConnected(account.id);
+      await this.store.markAccountConnected(account.id, makeDefault);
+      await this.browsers.captureCookies(account.id, page);
       if (!attached) {
         await this.store.setHeadlessAfterLogin(account.id, true);
         await this.browsers.reset(account.id);
       }
       return info;
-    });
+    }
   }
 
   /** Reads the signed-in email, plan and Flow credits from Flow's account panel. */
@@ -365,8 +439,12 @@ export class FlowAdapter {
   async refreshAccountInfo(accountId: string): Promise<AccountInfo & { accountId: string; connectionStatus: string }> {
     const account = await this.store.requireAccount(accountId);
     return this.browsers.runExclusive(account.id, async () => {
-      const page = await this.readyPage(account.id, false);
-      const access = await this.waitForAccessState(page, 10_000);
+      let page = await this.readyPage(account.id, false);
+      let access = await this.waitForAccessState(page, 10_000);
+      if (!access.signedIn && await this.reviveUnlocked(account.id, true)) {
+        page = await this.readyPage(account.id, false);
+        access = await this.waitForAccessState(page, 10_000);
+      }
       if (!access.workspaceAvailable) {
         if (access.signedIn) await this.store.markAccountAccessUnavailable(account.id, "Flow opened its public landing page instead of the generation workspace.");
         else await this.store.markAccountNeedsReconnect(account.id, "The saved Flow session is signed out.");
@@ -377,6 +455,7 @@ export class FlowAdapter {
       const info = await this.readAccountPanel(page);
       await this.store.recordAccountInfo(account.id, info);
       await this.store.markAccountConnected(account.id, false);
+      await this.browsers.captureCookies(account.id, page);
       return { accountId: account.id, connectionStatus: "connected", ...info };
     });
   }
@@ -384,9 +463,16 @@ export class FlowAdapter {
   async inspect(accountId?: string): Promise<UiCapabilities> {
     const account = await this.store.requireAccount(accountId);
     return this.browsers.runExclusive(account.id, async () => {
-      const page = await this.readyPage(account.id, false);
-      const access = await this.waitForAccessState(page, 8_000);
-      if (access.workspaceAvailable) await this.store.markAccountConnected(account.id, false);
+      let page = await this.readyPage(account.id, false);
+      let access = await this.waitForAccessState(page, 8_000);
+      if (!access.signedIn && await this.reviveUnlocked(account.id, true)) {
+        page = await this.readyPage(account.id, false);
+        access = await this.waitForAccessState(page, 8_000);
+      }
+      if (access.workspaceAvailable) {
+        await this.store.markAccountConnected(account.id, false);
+        await this.browsers.captureCookies(account.id, page);
+      }
       else if (access.signedIn) {
         await this.store.markAccountAccessUnavailable(account.id, "Flow opened its public landing page instead of the generation workspace.");
       } else {
@@ -507,7 +593,7 @@ export class FlowAdapter {
   }
 
   async generate(request: GenerationRequest): Promise<FlowJob> {
-    const account = await this.store.requireConnectedAccount(request.accountId);
+    const account = await this.ensureConnectedAccount(request.accountId);
     const job = await this.store.createJob({ ...request, accountId: account.id });
     return this.browsers.runExclusive(account.id, async () => {
       let page: Page | undefined;
@@ -635,7 +721,7 @@ export class FlowAdapter {
    * versions) and fetches the files.
    */
   async downloadProjectImages(request: ProjectImagesRequest): Promise<ProjectImagesResult> {
-    const account = await this.store.requireConnectedAccount(request.accountId);
+    const account = await this.ensureConnectedAccount(request.accountId);
     return this.browsers.runExclusive(account.id, async () => {
       const page = await this.readyPage(account.id, true);
       await this.openNamedProject(page, request.project);
@@ -757,16 +843,39 @@ export class FlowAdapter {
     return job;
   }
 
-  private async readyPage(accountId: string, requireLogin: boolean, url?: string): Promise<Page> {
+  /** Opens Flow (or `url`) and returns the page; caller holds the account lock. */
+  private async openFlowPage(accountId: string, url?: string): Promise<Page> {
     const page = await this.browsers.pageFor(accountId);
+    const target = url || FLOW_URL;
+    const account = await this.store.requireAccount(accountId);
+    if (this.browsers.consumeSyncApplied(accountId) && account.email) {
+      // Synced cookies carry every account signed into the user's browser, in
+      // that browser's order: pick this account's email again explicitly.
+      await page.goto(`https://accounts.google.com/AccountChooser?continue=${encodeURIComponent(target)}&Email=${encodeURIComponent(account.email)}`, { waitUntil: "domcontentloaded" }).catch(() => undefined);
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline && /accounts\.google\.com/i.test(page.url())) {
+        const tile = page.locator(`[data-identifier="${account.email}" i], [data-email="${account.email}" i]`).first();
+        if (await tile.isVisible().catch(() => false)) await tile.click().catch(() => undefined);
+        await page.waitForTimeout(1_000);
+      }
+    }
     if (!isFlowUrl(page.url())) {
-      await page.goto(url || FLOW_URL, { waitUntil: "domcontentloaded" });
+      await page.goto(target, { waitUntil: "domcontentloaded" });
     } else if (url && page.url() !== url) {
       await page.goto(url, { waitUntil: "domcontentloaded" });
     }
     await page.waitForTimeout(1_000);
+    return page;
+  }
+
+  private async readyPage(accountId: string, requireLogin: boolean, url?: string): Promise<Page> {
+    let page = await this.openFlowPage(accountId, url);
     if (requireLogin) {
-      const access = await this.waitForAccessState(page, 8_000);
+      let access = await this.waitForAccessState(page, 8_000);
+      if (!access.signedIn && await this.reviveUnlocked(accountId, true)) {
+        page = await this.openFlowPage(accountId, url);
+        access = await this.waitForAccessState(page, 8_000);
+      }
       if (!access.signedIn) {
         await this.store.markAccountNeedsReconnect(accountId, "The saved Flow session is signed out.");
         throw new FlowError(
@@ -791,6 +900,7 @@ export class FlowAdapter {
         );
       }
       await this.store.markAccountConnected(accountId, false);
+      await this.browsers.captureCookies(accountId, page);
     }
     return page;
   }
@@ -1542,9 +1652,14 @@ export class FlowAdapter {
 
   private async ensureAgentAutoApprove(page: Page): Promise<void> {
     await page.keyboard.press("Escape").catch(() => undefined);
-    // Without Flow Agent the prompt box generates directly: there is no
-    // agent confirmation to turn off. Credit consent stays with flow_confirm.
-    if (!(await firstVisible(this.agentSettingsLocators(page))) && await this.usesPromptBoxSettings(page)) return;
+    // Without Flow Agent there is no agent confirmation to turn off. That is
+    // either the classic prompt-box settings (flow-prompt-box-settings), or a
+    // newer Flow home prompt box (flow-base-prompt-box) whose settings trigger
+    // is hidden until a prompt is entered. Credit consent stays with flow_confirm.
+    if (!(await firstVisible(this.agentSettingsLocators(page)))) {
+      if (await this.usesPromptBoxSettings(page)) return;
+      if (await page.locator('flow-base-prompt-box, button[aria-label="Settings trigger"]').count()) return;
+    }
     // Old UI: a radio with value AUTO_APPROVE plus a Save button. Current UI
     // (flow.google.com): "Confirm before generating" Always/Never toggles with
     // no value attribute that save on click; "Never" is the last toggle.

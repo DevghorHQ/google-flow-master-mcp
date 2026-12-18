@@ -18,12 +18,19 @@ export interface BridgeAccountSummary {
   browserProfile?: string;
   connectionStatus?: string;
   isDefault?: boolean;
+  lastSessionSyncAt?: string;
 }
 
 export interface BridgeHooks {
   accounts?: () => Promise<BridgeAccountSummary[]>;
   /** Re-checks one connected account in Flow and returns its new summary. */
   refresh?: (email: string) => Promise<BridgeAccountSummary>;
+  /**
+   * A fresh session the extension sent on its own (browser start, timer or a
+   * Google cookie change) for an email that is already connected. It never
+   * creates a new account: the first connection stays a verified, user-started step.
+   */
+  sync?: (session: TransferredBrowserSession) => Promise<unknown>;
 }
 
 function validateBrowser(value: unknown): BrowserIdentity | undefined {
@@ -242,22 +249,23 @@ export class CookieBridge {
       }
       return;
     }
+    if (request.method === "POST" && request.url === "/sync") {
+      try {
+        const session = this.parseSession(await this.readBody(request));
+        if (!session.account?.email) throw new FlowError("validation_error", "An automatic session sync must name the Google account email.");
+        if (!this.hooks.sync) throw new FlowError("validation_error", "This Flow MCP does not accept automatic session sync.");
+        this.json(response, 200, { ok: true, ...(await this.hooks.sync(session) as object) });
+      } catch (error) {
+        this.json(response, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
     if (request.method !== "POST" || request.url !== "/session") {
       this.json(response, 404, { error: "not_found" });
       return;
     }
     try {
-      const body = await this.readBody(request);
-      const parsed = JSON.parse(body) as Record<string, unknown>;
-      const browser = validateBrowser(parsed.browser);
-      const account = validateAccount(parsed.account);
-      const session: TransferredBrowserSession = {
-        cookies: validateCookies(parsed.cookies),
-        ...(browser ? { browser } : {}),
-        ...(account ? { account } : {}),
-        ...(typeof parsed.extensionId === "string" && /^[a-p]{32}$/.test(parsed.extensionId) ? { extensionId: parsed.extensionId } : {}),
-        receivedAt: new Date().toISOString(),
-      };
+      const session = this.parseSession(await this.readBody(request));
       // One waiting session per browser account: a repeated click replaces it.
       const key = (item: TransferredBrowserSession): string => `${item.browser?.name ?? ""}|${item.account?.email ?? ""}`;
       this.queued = [...this.fresh().filter((item) => key(item) !== key(session)), session];
@@ -265,6 +273,19 @@ export class CookieBridge {
     } catch (error) {
       this.json(response, 400, { error: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  private parseSession(body: string): TransferredBrowserSession {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    const browser = validateBrowser(parsed.browser);
+    const account = validateAccount(parsed.account);
+    return {
+      cookies: validateCookies(parsed.cookies),
+      ...(browser ? { browser } : {}),
+      ...(account ? { account } : {}),
+      ...(typeof parsed.extensionId === "string" && /^[a-p]{32}$/.test(parsed.extensionId) ? { extensionId: parsed.extensionId } : {}),
+      receivedAt: new Date().toISOString(),
+    };
   }
 
   private async readBody(request: IncomingMessage): Promise<string> {
